@@ -220,7 +220,7 @@ def blobref_to_dict(ref: BlobRef) -> dict:
 
 
 def verify_store(store_dir) -> tuple[bool, list[str]]:
-    """Reads every blob in weights.bin once and checks it against the
+    """Reads every stored blob once and checks it against the
     manifest's stored CRC32s. This is the expensive, thorough check --
     O(file size) disk read plus O(file size) CRC computation -- meant to be
     run explicitly (a CLI `afterimage verify` command, or once at the start
@@ -233,15 +233,21 @@ def verify_store(store_dir) -> tuple[bool, list[str]]:
     """
     store_dir = pathlib.Path(store_dir)
     manifest = json.loads((store_dir / "manifest.json").read_text())
-    bad = []
-    with BinaryWeightReader(store_dir / "weights.bin") as reader:
-        for key, meta in manifest["tensors"].items():
-            for ref in meta.get("blobs", {}).values():
-                if "crc32" not in ref:
-                    continue  # store predates checksums; nothing to check
-                try:
-                    reader.read(ref, verify=True)
-                except ValueError:
-                    bad.append(key)
-                    break
-    return (len(bad) == 0, bad)
+    tensors = manifest["tensors"]
+    files = [("weights.bin", "blobs")]
+    if any("w12_base" in meta for meta in tensors.values()):
+        from .w12_store import W12_BASE_FILE
+        files.append((W12_BASE_FILE, "w12_base"))
+    bad = set()
+    for filename, field in files:
+        with BinaryWeightReader(store_dir / filename) as reader:
+            for key, meta in tensors.items():
+                for ref in meta.get(field, {}).values():
+                    if "crc32" not in ref:
+                        continue  # store predates checksums; nothing to check
+                    try:
+                        reader.read(ref, verify=True)
+                    except ValueError:
+                        bad.add(key)
+                        break
+    return (not bad, sorted(bad))

@@ -368,6 +368,10 @@ class EngineConfig:
     vram_cap_gb: float | None = None
     vram_safety_margin_gb: float = 0.0
     max_context: int | None = None
+    # keep decoder layers [0, resident_layers) whole in VRAM and stream every other layer
+    # (the fixed policy otherwise); used without vram_budget_gb (SubSpec live: the drafter
+    # shares exactly those layers)
+    resident_layers: int | None = None
     io_prefetch_depth: int = 1
     storage_read_policy: str = "per_blob"
     storage_extent_max_bytes: int = 1 << 28
@@ -410,6 +414,10 @@ class EngineConfig:
     trace_output: str | None = None
 
     def __post_init__(self) -> None:
+        if self.resident_layers is not None and (self.resident_layers < 0
+                                                 or self.vram_budget_gb is not None):
+            raise ValueError("resident_layers is a non-negative layer count, used without "
+                             "vram_budget_gb")
         if self.quantize not in (None, "q8"):
             raise ValueError(
                 "quantize must be None (lossless) or 'q8', got %r" % (self.quantize,))

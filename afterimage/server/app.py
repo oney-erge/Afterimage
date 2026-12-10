@@ -13,6 +13,7 @@ import asyncio
 import base64
 import binascii
 import dataclasses
+import gc
 import io
 import json
 import logging
@@ -46,6 +47,7 @@ from afterimage.reference import MEASURED_REFERENCE
 from afterimage.runtime.config import EngineConfig
 from afterimage.server.acquisition import acquire_model
 from afterimage.server.catalog import search_catalog
+from afterimage.server.detokenize import CompletionDecoder
 from afterimage.server.discovery import discover_local_models
 from afterimage.server.hardware import disk_info, memory_info
 from afterimage.server.jobs import registry
@@ -91,17 +93,13 @@ def version() -> dict:
 
 @app.get("/api/stats")
 def last_stats() -> dict:
-    """The counters from the most recently completed /v1/chat/completions
-    call on the currently loaded engine -- StreamStats.reset() runs at the
-    start of each request, so this is that request's numbers, not a
-    lifetime total."""
+    """Return a snapshot of the most recent completed chat request."""
     if _engine_cache._sm is None:
         raise HTTPException(404, "no model loaded yet")
-    sm = _engine_cache._sm
-    completion_len = _engine_cache._last_completion_len
-    if completion_len is None:
+    stats = _engine_cache._last_stats
+    if stats is None:
         raise HTTPException(404, "no completed generation on the loaded model yet")
-    return _stats_usage(sm, 0, completion_len)["afterimage"]
+    return stats
 
 
 # -- hardware / models -------------------------------------------------
@@ -1262,7 +1260,7 @@ class _EngineCache:
         self._tok = None
         self._draft_key = None
         self._draft = None
-        self._last_completion_len: int | None = None
+        self._last_stats: dict | None = None
         # Set only while a load is in progress, read (without the lock --
         # a tuple-or-None reference read is atomic under the GIL, and this
         # is a status hint, not something anything branches on for
@@ -1271,7 +1269,17 @@ class _EngineCache:
         # is held.
         self._loading_key: tuple | None = None
 
-    def get(self, model_id: str, cfg: EngineConfig):
+    def _clear_target(self) -> None:
+        engine = self._sm
+        self._sm = self._tok = self._key = self._last_stats = None
+        if engine is not None:
+            try:
+                engine.close()
+            finally:
+                del engine
+                gc.collect()  # model hooks can retain the old engine in a cycle
+
+    def get(self, model_id: str, cfg: EngineConfig, *, draft_model_id: str | None = None):
         # The full config fingerprint, not a hand-picked field subset -- an
         # earlier version keyed on only 5 fields, so a request that changed
         # e.g. draft_mode or lm_head_slice_rows but matched on those 5
@@ -1279,27 +1287,14 @@ class _EngineCache:
         # request's settings instead of reloading.
         key = (model_id, cfg.fingerprint())
         with self._lock:
+            if self._draft_key is not None and self._draft_key[0] != draft_model_id:
+                self._clear_draft()
             if self._key != key:
                 self._loading_key = key
                 try:
                     if self._sm is not None:
                         logger.info("evicting engine for %s to load %s", self._key[0], model_id)
-                        self._sm.close()
-                        self._sm = None
-                        # Nothing is loaded for the rest of this attempt.
-                        # Committing to the NEW key only after every
-                        # fallible step below succeeds (store-existence
-                        # check, tokenizer/config load, engine
-                        # construction) is what fixes the real bug this
-                        # replaced: the old code set self._key = key only
-                        # at the very end but had already cleared self._sm
-                        # to None above, so a failure in between left
-                        # _key pointing at the OLD model while _sm was
-                        # None -- the next request for that old model
-                        # matched _key, skipped reloading, and returned
-                        # None, 500ing every request until a THIRD model
-                        # was requested.
-                        self._key = None
+                    self._clear_target()
                     from transformers import AutoConfig, AutoProcessor, AutoTokenizer
                     import torch
                     from afterimage.runtime.streaming_engine import StreamingLosslessModel
@@ -1336,6 +1331,12 @@ class _EngineCache:
                     self._loading_key = None
             return self._sm, self._tok
 
+    def _clear_draft(self) -> None:
+        if self._draft is not None:
+            self._draft = None
+            self._draft_key = None
+            gc.collect()
+
     def get_draft(self, draft_model_id: str, device: str):
         """A small resident draft model, cached across requests the same
         way -- reloading a fresh copy every chat request would defeat the
@@ -1344,6 +1345,7 @@ class _EngineCache:
         with self._lock:
             if self._draft_key != key:
                 from afterimage.runtime.streaming_engine import load_draft_model
+                self._clear_draft()
                 self._draft = load_draft_model(draft_model_id, device=device)
                 self._draft_key = key
             return self._draft
@@ -1362,17 +1364,13 @@ class _EngineCache:
         """
         with self._lock:
             model_id = self._key[0] if self._key else None
-            if self._sm is not None:
-                self._sm.close()
-            self._sm = None
-            self._tok = None
-            self._key = None
-            self._last_completion_len = None
-            self._draft = None
-            self._draft_key = None
-            import torch
-            if torch.cuda.is_available():
-                torch.cuda.empty_cache()
+            try:
+                self._clear_target()
+            finally:
+                self._clear_draft()
+                import torch
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
             return model_id
 
 
@@ -1565,7 +1563,7 @@ def _prepare_generation(req: ChatCompletionRequest, control=None):
     metadata = (local or {}).get("metadata", {}).get("compatibility", {})
     vision = metadata.get("modality") == "vision-text"
     cfg, draft_model = _generation_config(req, vision=vision)
-    sm, processor = _engine_cache.get(req.model, cfg)
+    sm, processor = _engine_cache.get(req.model, cfg, draft_model_id=draft_model)
     if control is None:
         from afterimage.runtime.control import JobControl
         control = JobControl()
@@ -1581,16 +1579,18 @@ def _prepare_generation(req: ChatCompletionRequest, control=None):
     return sm, tokenizer, ids, stop_ids, draft, image_count
 
 
-def _stats_usage(sm, ids_len: int, completion_len: int) -> dict:
+def _stats_usage(sm, ids_len: int, completion_len: int, request_seconds: float,
+                 generation_seconds: float) -> dict:
     usage = {"prompt_tokens": ids_len, "completion_tokens": completion_len,
              "total_tokens": ids_len + completion_len}
     afterimage_stats = {
-        "seconds_per_token": (
-            (sm.stats.io_seconds + sm.stats.decode_seconds + sm.stats.compute_seconds)
-            / max(completion_len, 1)),
+        "seconds_per_token": request_seconds / max(completion_len, 1),
+        "request_wall_seconds": request_seconds,
+        "generation_wall_seconds": generation_seconds,
         "io_seconds": sm.stats.io_seconds,
         "decode_seconds": sm.stats.decode_seconds,
         "compute_seconds": sm.stats.compute_seconds,
+        "draft_seconds": sm.stats.draft_seconds,
         "bytes_read_gb": sm.stats.bytes_read / 1e9,
         "prefetch_hit_rate": (sm.stats.prefetch_hits /
                               max(sm.stats.prefetch_hits + sm.stats.prefetch_misses, 1)),
@@ -1606,6 +1606,22 @@ def _stats_usage(sm, ids_len: int, completion_len: int) -> dict:
     return usage
 
 
+def _completed_usage(sm, prompt_len: int, completion_len: int, request_started: float,
+                     generation_seconds: float) -> dict:
+    # Start after GPU admission so this covers model/prompt setup and generation,
+    # with queue time and HTTP transport outside the measurement.
+    usage = _stats_usage(sm, prompt_len, completion_len,
+                         time.perf_counter() - request_started, generation_seconds)
+    _engine_cache._last_stats = usage["afterimage"]
+    return usage
+
+
+def _finish_reason(tokens: list[int], limit: int, stop_ids: set) -> str:
+    if tokens and tokens[-1] in stop_ids:
+        return "stop"
+    return "length" if len(tokens) >= limit else "stop"
+
+
 @app.post("/v1/chat/completions")
 def chat_completions(req: ChatCompletionRequest):
     logger.info("chat completion: model=%s max_tokens=%d stream=%s draft=%s",
@@ -1616,9 +1632,11 @@ def chat_completions(req: ChatCompletionRequest):
     lane.acquire()
     handed_to_stream = False
     try:
+        request_started = time.perf_counter()
         sm, tok, ids, stop_ids, draft, _image_count = _prepare_generation(req)
         if req.stream:
-            stream = _stream_chat(sm, tok, ids, req, cid, created, stop_ids, draft, lane.release)
+            stream = _stream_chat(sm, tok, ids, req, cid, created, stop_ids, draft, lane.release,
+                                  request_started=request_started)
             handed_to_stream = True
             return StreamingResponse(stream, media_type="text/event-stream")
 
@@ -1626,6 +1644,7 @@ def chat_completions(req: ChatCompletionRequest):
         sm.stats.reset()
         if torch.cuda.is_available():
             torch.cuda.reset_peak_memory_stats()
+        generation_started = time.perf_counter()
         with torch.no_grad():
             if draft is not None:
                 seq, _policy = sm.generate_adaptive(
@@ -1633,13 +1652,14 @@ def chat_completions(req: ChatCompletionRequest):
                     temperature=req.temperature, stop_token_ids=stop_ids)
             else:
                 seq = sm.generate_greedy(ids, max_new_tokens=req.max_tokens, stop_token_ids=stop_ids)
-        text = tok.decode(seq[0, ids.shape[1]:], skip_special_tokens=True)
-        completion_len = seq.shape[1] - ids.shape[1]
-        _engine_cache._last_completion_len = completion_len
+        generation_seconds = time.perf_counter() - generation_started
+        tokens = seq[0, ids.shape[1]:].tolist()
+        text = tok.decode(tokens, skip_special_tokens=True)
         return {"id": cid, "object": "chat.completion", "created": created, "model": req.model,
                 "choices": [{"index": 0, "message": {"role": "assistant", "content": text},
-                            "finish_reason": "stop"}],
-                "usage": _stats_usage(sm, ids.shape[1], completion_len)}
+                            "finish_reason": _finish_reason(tokens, req.max_tokens, stop_ids)}],
+                "usage": _completed_usage(sm, ids.shape[1], len(tokens), request_started,
+                                          generation_seconds)}
     finally:
         if not handed_to_stream:
             lane.release()
@@ -1655,6 +1675,7 @@ def start_chat(req: ChatCompletionRequest) -> dict:
     def work(control):
         import torch
 
+        request_started = time.perf_counter()
         sm, tokenizer, ids, stop_ids, draft, image_count = _prepare_generation(
             req, control=control
         )
@@ -1671,6 +1692,7 @@ def start_chat(req: ChatCompletionRequest) -> dict:
         sm.stats.reset()
         if torch.cuda.is_available():
             torch.cuda.reset_peak_memory_stats()
+        generation_started = time.perf_counter()
         with torch.no_grad():
             if draft is not None:
                 sequence, _policy = sm.generate_adaptive(
@@ -1683,14 +1705,15 @@ def start_chat(req: ChatCompletionRequest) -> dict:
                     ids, max_new_tokens=req.max_tokens, on_token=on_token,
                     stop_token_ids=stop_ids,
                 )
+        generation_seconds = time.perf_counter() - generation_started
         completion_len = sequence.shape[1] - ids.shape[1]
-        _engine_cache._last_completion_len = completion_len
         text = tokenizer.decode(
             sequence[0, ids.shape[1]:], skip_special_tokens=True
         )
         return {
             "model": req.model, "text": text,
-            "usage": _stats_usage(sm, ids.shape[1], completion_len),
+            "usage": _completed_usage(sm, ids.shape[1], completion_len, request_started,
+                                      generation_seconds),
         }
 
     job = registry.create("chat", work, model_id=req.model, lane="gpu")
@@ -1698,7 +1721,7 @@ def start_chat(req: ChatCompletionRequest) -> dict:
 
 
 def _stream_chat(sm, tok, ids, req: ChatCompletionRequest, cid: str, created: int,
-                 stop_ids: set, draft=None, release_lane=None):
+                 stop_ids: set, draft=None, release_lane=None, *, request_started: float):
     """Runs generation in a background thread, pushing each token's decoded
     text piece into a queue that this generator drains -- the standard
     bridge for turning a synchronous, blocking token loop into an SSE
@@ -1720,21 +1743,19 @@ def _stream_chat(sm, tok, ids, req: ChatCompletionRequest, cid: str, created: in
 
     q: queue.Queue = queue.Queue()
     TOKEN, ERROR, DONE = "token", "error", "done"
-    gen_t0 = time.perf_counter()
-
-    n_tokens = 0
+    decoder = CompletionDecoder(tok)
 
     def on_token(tok_id: int) -> None:
-        nonlocal n_tokens
-        n_tokens += 1
-        piece = tok.decode([tok_id], skip_special_tokens=True)
-        q.put((TOKEN, piece))
+        piece = decoder.add(tok_id)
+        if piece:
+            q.put((TOKEN, piece))
 
     def run():
         try:
             sm.stats.reset()
             if torch.cuda.is_available():
                 torch.cuda.reset_peak_memory_stats()
+            generation_started = time.perf_counter()
             with torch.no_grad():
                 if draft is not None:
                     sm.generate_adaptive(ids, max_new_tokens=req.max_tokens,
@@ -1743,25 +1764,23 @@ def _stream_chat(sm, tok, ids, req: ChatCompletionRequest, cid: str, created: in
                 else:
                     sm.generate_greedy(ids, max_new_tokens=req.max_tokens,
                                        on_token=on_token, stop_token_ids=stop_ids)
+            generation_seconds = time.perf_counter() - generation_started
+            tail = decoder.finish()
+            if tail:
+                q.put((TOKEN, tail))
+            usage = _completed_usage(sm, ids.shape[1], len(decoder.tokens), request_started,
+                                     generation_seconds)
+            q.put((DONE, (usage, _finish_reason(decoder.tokens, req.max_tokens, stop_ids))))
         except Exception as exc:  # noqa: BLE001 - serialize generation failure to SSE
             q.put((ERROR, "%s: %s" % (type(exc).__name__, exc)))
         finally:
-            try:
-                _engine_cache._last_completion_len = n_tokens
-                try:
-                    usage = _stats_usage(sm, ids.shape[1], n_tokens)
-                except Exception as exc:  # noqa: BLE001 - serialize stats failure to SSE
-                    q.put((ERROR, "%s: %s" % (type(exc).__name__, exc)))
-                    usage = None
-                q.put((DONE, usage))
-            finally:
-                if release_lane is not None:
-                    release_lane()
+            if release_lane is not None:
+                release_lane()
 
     threading.Thread(target=run, daemon=True).start()
 
     def events():
-        return _stream_events(q, sm, req, cid, created, gen_t0, TOKEN, ERROR, DONE)
+        return _stream_events(q, sm, req, cid, created, request_started, TOKEN, ERROR, DONE)
 
     return events()
 
@@ -1791,7 +1810,6 @@ def _stream_events(q, sm, req, cid, created, gen_t0, TOKEN, ERROR, DONE):
         return "data: " + json.dumps(payload) + "\n\n"
 
     yield chunk({"role": "assistant", "content": ""})
-    usage = None
     while True:
         try:
             kind, value = q.get(timeout=1.0)
@@ -1799,7 +1817,7 @@ def _stream_events(q, sm, req, cid, created, gen_t0, TOKEN, ERROR, DONE):
             yield progress_event()
             continue
         if kind == DONE:
-            usage = value
+            usage, finish_reason = value
             break
         if kind == ERROR:
             yield "data: " + json.dumps({
@@ -1808,7 +1826,7 @@ def _stream_events(q, sm, req, cid, created, gen_t0, TOKEN, ERROR, DONE):
             yield "data: [DONE]\n\n"
             return
         yield chunk({"content": value})
-    yield chunk({}, finish_reason="stop")
+    yield chunk({}, finish_reason=finish_reason)
     yield "data: " + json.dumps({"id": cid, "object": "chat.completion.chunk.usage",
                                  "usage": usage}) + "\n\n"
     yield "data: [DONE]\n\n"
