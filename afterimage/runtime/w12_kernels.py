@@ -301,3 +301,55 @@ def warm_up(ops, device, ms=(1, 16, 32, 64, 128, 256)) -> None:
         for m in ms:
             draft_linear(torch.zeros(m, shape[1], dtype=torch.bfloat16, device=device), op)
     torch.cuda.synchronize(device)
+
+
+# -- exact decode (verification path) ------------------------------------------------------
+if triton is not None:
+    @triton.jit
+    def _w12_decode_kernel(ae_ptr, base_ptr, b_ptr, out_ptr, rows, cols, row0,
+                           stride_ae, stride_b, stride_out,
+                           BLOCK_R: tl.constexpr, BLOCK_C: tl.constexpr):
+        """Exact BF16 bits from the A+E byte, the row's window top and the B nibble:
+        sign | (offset + base - 15) << 7 | top3 << 4 | nibble. Escapes are written after."""
+        pr = tl.program_id(0)
+        pc = tl.program_id(1)
+        r = pr * BLOCK_R + tl.arange(0, BLOCK_R)
+        c = pc * BLOCK_C + tl.arange(0, BLOCK_C)
+        mr = r < rows
+        m = mr[:, None] & (c[None, :] < cols)
+        ae = tl.load(ae_ptr + (row0 + r)[:, None] * stride_ae + c[None, :], mask=m,
+                     other=0).to(tl.int32)
+        base = tl.load(base_ptr + row0 + r, mask=mr, other=0).to(tl.int32)
+        bb = tl.load(b_ptr + r[:, None] * stride_b + (c // 2)[None, :], mask=m,
+                     other=0).to(tl.int32)
+        nib = (bb >> ((c % 2) * 4)[None, :]) & 0xF
+        bits = (((ae >> 7) & 1) << 15) | ((((ae >> 3) & 0xF) + base[:, None] - 15) << 7) \
+            | ((ae & 7) << 4) | nib
+        tl.store(out_ptr + (row0 + r)[:, None] * stride_out + c[None, :],
+                 (bits & 0xFFFF).to(tl.int16), mask=m)
+
+
+DECODE_BLOCK_BYTES = 1 << 23   # B-plane bytes moved to the GPU per launch (bounds scratch)
+
+
+def decode_exact(pl: W12Planes, refinement: torch.Tensor) -> torch.Tensor:
+    """w12._reconstruct(pl, refinement) in one kernel per row block: the same bits.
+    ``refinement`` (the B plane, uint8 [rows, ceil(cols / 2)]) may be on the host (it is
+    copied to the GPU a block at a time) or already on the GPU."""
+    rows, cols = pl.shape
+    dev = pl.ae.device
+    out = torch.empty(pl.shape, dtype=torch.int16, device=dev)
+    half = refinement.shape[1]
+    block_rows = max(1, DECODE_BLOCK_BYTES // max(half, 1))
+    for start in range(0, rows, block_rows):
+        stop = min(rows, start + block_rows)
+        b = refinement[start:stop]
+        if b.device != dev:
+            b = b.to(dev)                 # blocking: the host buffer may be reused after
+        n = stop - start
+        grid = (triton.cdiv(n, 16), triton.cdiv(cols, 256))
+        _w12_decode_kernel[grid](pl.ae, pl.base, b, out, n, cols, start,
+                                 pl.ae.stride(0), b.stride(0), out.stride(0),
+                                 BLOCK_R=16, BLOCK_C=256, num_warps=4)
+    out.view(-1)[pl.esc_idx] = pl.esc_val
+    return out.view(torch.bfloat16)

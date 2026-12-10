@@ -175,9 +175,16 @@ def _reconstruct_reference(pl: W12Planes, refinement: torch.Tensor | None) -> to
 
 
 def decode(pl: W12Planes) -> torch.Tensor:
-    """The exact original BF16 tensor (verification path: A+E resident, B streamed)."""
+    """The exact original BF16 tensor (verification path: A+E resident, B streamed).
+    On a CUDA GPU with Triton, one fused kernel per row block (w12_kernels.decode_exact,
+    the same bits); AFTERIMAGE_DRAFT_KERNELS=0 keeps the reference kernels."""
     if pl.b is None:
         raise ValueError("exact W12 reconstruction requires the refinement plane")
+    if pl.ae.is_cuda and pl.ae.dim() == 2:
+        from . import w12_kernels
+
+        if w12_kernels.fast_draft_available(pl.ae.device):
+            return w12_kernels.decode_exact(pl, pl.b)
     return _reconstruct(pl, pl.b)
 
 

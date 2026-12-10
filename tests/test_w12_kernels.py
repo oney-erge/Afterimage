@@ -137,3 +137,23 @@ def test_install_fused_norms_only_while_active():
     on = model(x)
     assert torch.allclose(off.float(), on.float(), rtol=2 ** -7, atol=1e-6)
     assert wk.install_fused_norms(model, lambda: True) == 0   # idempotent
+
+
+@gpu
+@pytest.mark.parametrize("rows,cols", [(256, 256), (300, 1027), (5000, 64)])
+def test_decode_exact_matches_the_reference_bit_for_bit(rows, cols, monkeypatch):
+    """Every BF16 bit pattern (and random weights) decode to the same bits as the
+    reference reconstruction, with the B plane on the host or on the GPU."""
+    monkeypatch.setattr(wk, "DECODE_BLOCK_BYTES", 4096)       # several row blocks
+    allbits = torch.arange(-32768, 32768, dtype=torch.int32).to(torch.int16)
+    n = rows * cols
+    w = allbits.repeat(-(-n // allbits.numel()))[torch.randperm(n)].view(torch.bfloat16)
+    pl = w12.encode(w.view(rows, cols))
+    want = w12._reconstruct_reference(pl, pl.b)
+    gpu_pl = dataclasses.replace(pl, ae=pl.ae.cuda(), base=pl.base.cuda(),
+                                 esc_idx=pl.esc_idx.cuda(), esc_val=pl.esc_val.cuda())
+    for b in (pl.b, pl.b.cuda()):
+        got = wk.decode_exact(gpu_pl, b).cpu()
+        assert torch.equal(got.view(torch.int16), want.view(torch.int16))
+    assert torch.equal(w12.decode(dataclasses.replace(gpu_pl, b=pl.b)).cpu().view(torch.int16),
+                       w.view(rows, cols).view(torch.int16))

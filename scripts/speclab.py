@@ -484,6 +484,14 @@ def cmd_codesign(args) -> int:
     return 0
 
 
+def _graph_drafting() -> bool:
+    """Live drafters run as CUDA-graph replays unless AFTERIMAGE_GRAPH_DRAFT=0."""
+    import os
+
+    import torch
+    return os.environ.get("AFTERIMAGE_GRAPH_DRAFT", "1") != "0" and torch.cuda.is_available()
+
+
 def _check_live_gpu(cap_gb: float) -> None:
     import os
     from afterimage.speclab.guard import _cmd, gpu_snapshot
@@ -684,6 +692,17 @@ def cmd_live(args) -> int:
                 indent=1), encoding="utf-8")
             drafts = [CausalLM(SubstituteDraftModel(engine), name=args.model + "-subspec-live",
                                topk=32)]
+        if drafts and _graph_drafting():
+            # every drafter, ours and the rivals alike, as a CUDA-graph replay of a lean
+            # forward over its own weights (speclab/graph_draft.py)
+            from afterimage.speclab.graph_draft import graph_drafter
+            kind = "w12" if args.bitsplit else "subspec" if subspec is not None else "hf"
+            # tree slots: 2,048 holds every k=512 pass seen so far (at most 2,018 nodes
+            # fed); a larger tree restarts its cache mid-pass instead of growing it
+            drafts = [graph_drafter(d, kind, context + 2048,
+                                    engine=engine if kind != "hf" else None) for d in drafts]
+            print("graph drafting: %s, cache %d slots, %.2f GB allocated"
+                  % (kind, drafts[0].lean.capacity, torch.cuda.memory_allocated() / 1e9))
         if args.cost_profile:
             profile = CostProfile.load(args.cost_profile)
             profiles[profile.name] = profile

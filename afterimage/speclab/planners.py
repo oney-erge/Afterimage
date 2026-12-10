@@ -411,6 +411,10 @@ class SpecExec(Planner):
             if not todo:
                 break
             rows = ctx.expand([c.path for c in todo])
+            # a candidate outside the current top-k never returns to it (candidates are
+            # only added, children never outrank their parent): keep the top-k only.
+            # Same trees, ties included (nsmallest keeps insertion order).
+            cands = top
             for c, row in zip(todo, rows):
                 expanded.add(c.path)
                 cands.extend(_children(c.path, -c.neg_path_prob, row, self.k))
@@ -479,6 +483,7 @@ class CostAware(Planner):
             for c, row in zip(todo, rows):
                 expanded.add(c.path)
                 cands.extend(_children(c.path, -c.neg_path_prob, row, self.kmax))
+            cands = heapq.nsmallest(self.kmax, cands)   # only the top kmax can matter
             draft_s = sum(self.profile.draft_call(m) for m in ctx.draft_calls)
             ratio, n = self._best(cands, draft_s)
             if ratio <= best * (1 + 1e-9):
@@ -515,6 +520,7 @@ def _best_first(ctx: PlanContext, k: int, b: int, dmax: int, source: str | None 
         if not todo:
             break
         rows = rows_fn([c.path for c in todo])
+        cands = top                 # the top-k only (see SpecExec.plan)
         for c, row in zip(todo, rows):
             expanded.add(c.path)
             cands.extend(kids(c.path, -c.neg_path_prob, row))

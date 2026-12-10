@@ -232,3 +232,65 @@ def test_a_zero_logit_gap_is_a_tie_not_a_missing_value():
             dict(base, exact=True, notes={})]
     c = emulation_checks(recs)["m"]
     assert c["tie_mismatches"] == 1 and c["other_mismatches"] == 1
+
+
+def _ref_specexec(p, ctx):
+    """SpecExec.plan before candidate pruning (the reference)."""
+    import heapq
+
+    from afterimage.speclab.planners import _children, _materialise
+    cands = _children((), 1.0, ctx.root(), p.k)
+    expanded = set()
+    while not (p.calls and len(ctx.draft_calls) >= p.calls):
+        top = heapq.nsmallest(p.k, cands)
+        todo = [c for c in top if c.path not in expanded and len(c.path) < p.dmax][: p.b]
+        if not todo:
+            break
+        rows = ctx.expand([c.path for c in todo])
+        for c, row in zip(todo, rows):
+            expanded.add(c.path)
+            cands.extend(_children(c.path, -c.neg_path_prob, row, p.k))
+    return _materialise(heapq.nsmallest(p.k, cands))
+
+
+def _ref_cost_aware(p, ctx):
+    """CostAware.plan before candidate pruning (the reference)."""
+    import heapq
+
+    from afterimage.speclab.planners import _children, _materialise
+    cands = _children((), 1.0, ctx.root(), p.kmax)
+    draft_s = sum(p.profile.draft_call(m) for m in ctx.draft_calls)
+    best, n_star = p._best(cands, draft_s)
+    expanded = set()
+    while True:
+        top = heapq.nsmallest(max(n_star, p.b), cands)
+        todo = [c for c in top if c.path not in expanded and len(c.path) < p.dmax][: p.b]
+        if not todo:
+            break
+        rows = ctx.expand([c.path for c in todo])
+        for c, row in zip(todo, rows):
+            expanded.add(c.path)
+            cands.extend(_children(c.path, -c.neg_path_prob, row, p.kmax))
+        draft_s = sum(p.profile.draft_call(m) for m in ctx.draft_calls)
+        ratio, n = p._best(cands, draft_s)
+        if ratio <= best * (1 + 1e-9):
+            break
+        best, n_star = ratio, n
+    return _materialise(heapq.nsmallest(n_star, cands)) if n_star else DraftTree()
+
+
+@pytest.mark.parametrize("spec,ref", [("specexec:k=512,b=64", _ref_specexec),
+                                      ("specexec:k=64,b=8", _ref_specexec),
+                                      ("cost-aware:b=16@flat", _ref_cost_aware),
+                                      ("cost-aware:b=4@flat", _ref_cost_aware)])
+def test_pruned_best_first_planners_build_the_same_trees(spec, ref):
+    """Keeping only the current top-k candidates changes nothing: same trees, same calls."""
+    for seed in range(3):
+        src = SyntheticOracle([random.Random(seed).randrange(64) for _ in range(40)], vocab=64,
+                              k=32, p_top1=0.6, seed=seed)
+        planner = make_planner(spec, PROFILES)
+        for pos in (0, 7):
+            a, b = PlanContext(src, pos, []), PlanContext(src, pos, [])
+            got, want = planner.plan(a), ref(planner, b)
+            assert (got.tokens, got.parents) == (want.tokens, want.parents)
+            assert a.draft_calls == b.draft_calls
