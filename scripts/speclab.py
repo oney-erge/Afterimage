@@ -102,7 +102,8 @@ def cmd_corpus(args) -> int:
         lm = CausalLM.load(args.target, device=args.device, dtype=args.dtype)
     prompts = corpus_mod.load_prompts(args.prompts)
     data = corpus_mod.collect(lm, tok, prompts, args.max_new,
-                              temperature=args.temperature, base_seed=args.seed)
+                              temperature=args.temperature, base_seed=args.seed,
+                              batch=args.batch)
     data["prompts"] = args.prompts
     if args.reference_gpu_gib is not None:
         data["reference_gpu_gib"] = args.reference_gpu_gib
@@ -1047,6 +1048,8 @@ def main(argv=None) -> int:
     p.add_argument("--max-new", type=int, default=128)
     p.add_argument("--temperature", type=float, default=0.0)
     p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--batch", type=int, default=1,
+                   help="greedy references for this many prompts per decoding step")
     p.add_argument("--out", required=True)
     p.set_defaults(fn=cmd_corpus)
 

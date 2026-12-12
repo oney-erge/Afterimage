@@ -364,6 +364,46 @@ class CausalLM:
         return generated
 
     @torch.no_grad()
+    def greedy_batch(self, prompts: list[list[int]], max_new_tokens: int,
+                     eos_ids: set[int] | None = None) -> list[list[int]]:
+        """Greedy continuations of several prompts at once: the same incremental decoding
+        as ``greedy``, one step for the whole batch (left padding, an attention mask and
+        explicit positions). A streamed or offloaded reference moves its weights once per
+        step for every prompt in the batch instead of once per prompt."""
+        eos_ids = eos_ids or set()
+        n = len(prompts)
+        width = max(len(p) for p in prompts)
+        pad = next(iter(eos_ids), 0)
+        ids = torch.full((n, width), pad, dtype=torch.long)
+        mask = torch.zeros((n, width), dtype=torch.long)
+        for i, p in enumerate(prompts):
+            ids[i, width - len(p):] = torch.tensor(p)
+            mask[i, width - len(p):] = 1
+        ids, mask = ids.to(self.device), mask.to(self.device)
+        pos = (mask.cumsum(-1) - 1).clamp_min(0)
+        out = self.model(input_ids=ids, attention_mask=mask, position_ids=pos, use_cache=True,
+                         logits_to_keep=1)
+        cache = out.past_key_values
+        generated: list[list[int]] = [[] for _ in prompts]
+        done = [False] * n
+        last = pos[:, -1]
+        for _ in range(max_new_tokens):
+            tokens = out.logits[:, -1].float().argmax(-1).tolist()
+            for i, t in enumerate(tokens):
+                if not done[i]:
+                    generated[i].append(int(t))
+                    done[i] = t in eos_ids or len(generated[i]) >= max_new_tokens
+            if all(done):
+                break
+            step = torch.tensor([[t] for t in tokens], device=self.device)
+            mask = torch.cat([mask, torch.ones((n, 1), dtype=mask.dtype, device=self.device)], 1)
+            last = last + 1
+            out = self.model(input_ids=step, attention_mask=mask, position_ids=last[:, None],
+                             past_key_values=cache, use_cache=True)
+            cache = out.past_key_values
+        return generated
+
+    @torch.no_grad()
     def time_pass(self, ctx: PrefilledContext, n: int, repeats: int = 7,
                   warmup: int = 2) -> float:
         """Fastest of ``repeats`` timed tree passes with ``n`` chain-shaped nodes,

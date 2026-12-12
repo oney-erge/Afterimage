@@ -117,7 +117,7 @@ def case_seed(case_id: str, base_seed: int) -> int:
 
 def collect(target_lm, tokenizer, prompts: list[Prompt], max_new_tokens: int,
             log=print, temperature: float = 0.0, base_seed: int = 0,
-            checkpoint=None) -> dict:
+            checkpoint=None, batch: int = 1) -> dict:
     eos = set()
     for attr in ("eos_token_id", "pad_token_id"):
         val = getattr(tokenizer, attr, None)
@@ -128,6 +128,22 @@ def collect(target_lm, tokenizer, prompts: list[Prompt], max_new_tokens: int,
         ids = gen_cfg.eos_token_id
         eos.update(ids if isinstance(ids, list) else [ids])
     cases = []
+    if batch > 1 and temperature <= 0:
+        for start in range(0, len(prompts), batch):
+            if checkpoint is not None:
+                checkpoint()
+            group = prompts[start:start + batch]
+            ids = [render(tokenizer, p) for p in group]
+            refs = target_lm.greedy_batch(ids, max_new_tokens, eos)
+            for j, (p, prompt_ids, ref) in enumerate(zip(group, ids, refs)):
+                cases.append({"case_id": p.case_id, "task": p.task,
+                              "seed": case_seed(p.case_id, base_seed),
+                              "prompt_token_ids": prompt_ids, "generated_token_ids": ref})
+                log("[corpus %d/%d] %s (%s): %d prompt, %d generated tokens"
+                    % (start + j + 1, len(prompts), p.case_id, p.task, len(prompt_ids), len(ref)))
+        return {"schema": "speclab-corpus-2", "target_model": target_lm.name,
+                "decoding_mode": "greedy", "temperature": temperature, "base_seed": base_seed,
+                "max_new_tokens": max_new_tokens, "reference_batch": batch, "corpus": cases}
     for i, p in enumerate(prompts):
         if checkpoint is not None:
             checkpoint()

@@ -213,6 +213,8 @@ def options(size, cfg, arm, selection):
         return args + ["--draft", "compact:" + model(size) + "-AWQ,kind=awq"]
     if arm == "small":
         return args + ["--draft", "Qwen/Qwen3-1.7B", "--h19", PROFILES[size]]
+    if arm == "plain":          # plain streamed decoding, no drafter: the absolute baseline
+        return args
     raise ValueError("unknown arm")
 
 
@@ -336,15 +338,17 @@ def run_arm(size, cfg, arm, selection, reference, dest, methods, limit, extra=()
     dest.mkdir(parents=True, exist_ok=True)
     freeze(dest / "command.json", json.dumps(list(map(str, args))) + "\n")
     if not (dest / "live_summary.json").exists():
-        gpu(args, selection["graph"][arm])
+        gpu(args, selection["graph"].get(arm, False))
     return {m: validated_rows(dest, m, reference, size, cfg) for m in methods}
 
 
 def audit(reference, folder):
     path = folder / "agreement.json"
     if not path.exists():
+        # teacher-forced: one forward pass per request; a disagreement beyond the near-tie
+        # gap is re-checked token by token (output_audit.py)
         gpu(["-m", "afterimage.speclab.output_audit", "--corpus", reference, "--reference-gpu-gib", 18,
-             "--run", folder, "--device", "cuda", "--output", path])
+             "--run", folder, "--device", "cuda", "--mode", "teacher", "--output", path])
     result = load(path)
     require(result["corpus_sha256"] == digest(reference)
             and result["requests_sha256"] == digest(folder / "live_requests.jsonl"),
@@ -387,6 +391,9 @@ def diagnostics(size, cfg, selection, dest):
             if arm == "layer":
                 save(dest / "shape_by_layout.json", compare_shapes(rows, rival))
             audit(ref, where)
+    # plain streamed decoding at the same cap and prompts: the speed-up over ordinary decoding
+    plain = run_arm(size, cfg, "plain", selection, ref, dest / "dev" / "plain", ["ar"], 64)["ar"]
+    save(dest / "plain_vs_tree.json", {"tree_over_plain": compare_requests(plain, rows[TREE])})
     # A failed verifier call can leave an incomplete directory. Retain it and try a new one.
     path = dest / "probe"
     attempt = 0
@@ -441,8 +448,10 @@ def confirmation(size, cfg, selection, dest):
     ref = dest / "fresh-reference.json"
     if not ref.exists():
         tmp = dest / "generating.json"
+        # one six-prompt block per decoding step: the offloaded reference moves its weights
+        # once per step for six prompts instead of one
         gpu(["scripts/speclab.py", "corpus", "--target", model(size), "--device", "cuda",
-             "--reference-gpu-gib", 18,
+             "--reference-gpu-gib", 18, "--batch", 6,
              "--dtype", "bfloat16", "--max-new", LIMIT, "--prompts", "jsonl:" + str(PROMPTS),
              "--out", tmp])
         tmp.replace(ref)
