@@ -54,6 +54,71 @@ def multi(seed=0, n=60):
             "b": SyntheticOracle(ref, vocab=64, k=8, p_top1=0.4, seed=seed + 100)}
 
 
+@pytest.mark.parametrize("mode", ["confidence", "pooled", "threshold", "single"])
+def test_quota_replays_the_same_path_as_full_tree(mode):
+    planner = fitted(f"quota:width=5,depth=9,mode={mode}")
+    assert make_planner(planner.name).name == planner.name
+    for seed in range(12):
+        src = oracle(seed, n=9, p_top1=0.85)
+        ctx = PlanContext(src, 0, [])
+        tree = planner.plan(ctx)
+        positions = []
+        for i, token in enumerate(src.ref):
+            row = src.expand(0, [tuple(src.ref[:i])])[0]
+            positions.append((row.rank_of(token), float(row.probs[0])))
+        assert planner.accepted_from_ranks(positions, 0) == tree.accepted_length(src.ref)
+        assert tree.max_depth == 9
+        assert max(tree.width_at(d) for d in range(1, 10)) <= 5
+        assert len(tree) <= planner.budget == 45
+        assert len(ctx.draft_calls) == 9
+        assert planner.accepted_from_ranks([(None, 0.8)], 0) == 0
+
+
+def test_single_path_control_keeps_the_likeliest_branch_alive():
+    planner = make_planner("quota:depth=6,width=8,mode=single")
+    assert list(planner.split(6, 8, 0.70)) == [7, 1]
+    assert list(planner.split(6, 8, 0.71)) == [8, 0]
+    assert list(planner.split(5, 1, 0.1)) == [1, 0]
+    assert planner.accepted_from_ranks([(2, 0.6), (1, 0.5), (2, 0.6)], 0) == 2
+
+
+def test_quota_uses_calibration_and_divides_only_the_parent_budget():
+    planner = make_planner("quota:depth=4,width=4")
+    with pytest.raises(RuntimeError, match="calibration"):
+        planner.split(4, 4, 0.9)
+    planner.fit(Calibration([1, 2] * 50 + [1] * 100, [0.5] * 100 + [0.99] * 100, 2))
+    assert list(planner.split(1, 2, 0.5)) == [1, 1]
+    assert list(planner.split(4, 2, 0.99)) == [2, 0]
+    for q in range(1, 5):
+        assert planner.split(4, q, 0.5).sum() == q
+    with pytest.raises(ValueError):
+        make_planner("quota:width=0")
+
+
+def test_quota_matches_exhaustive_two_rank_recurrence():
+    planner = make_planner("quota:depth=12,width=7,mode=pooled")
+    planner.fit(Calibration([1] * 7 + [2] * 2 + [None], [0.65] * 10, 2))
+    values = np.zeros(8)
+    for depth in range(1, 13):
+        updated = np.zeros_like(values)
+        child = values + 1
+        child[0] = 0
+        for width in range(1, 8):
+            best = max(0.7 * child[k] + 0.2 * child[width - k] for k in range(width + 1))
+            first, second = planner.split(depth, width, 0.65)
+            assert 0.7 * child[first] + 0.2 * child[second] == pytest.approx(best)
+            updated[width] = best
+        values = updated
+
+
+def test_specexec_depth_control_preserves_default_identity():
+    assert make_planner("specexec:k=512,b=64").name == "specexec:k=512,b=64"
+    spec = "specexec:k=64,b=8,dmax=3"
+    planner = make_planner(spec)
+    assert planner.name == spec
+    assert planner.plan(PlanContext(oracle(), 0, [])).max_depth == 3
+
+
 def test_tree_basics_and_spec_tree_validation():
     t = DraftTree()
     a = t.add(ROOT, 5, 0.5)

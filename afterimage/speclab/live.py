@@ -30,7 +30,7 @@ import time
 import numpy as np
 import torch
 
-from .models import choose, tree_attention_mask
+from .models import choose, tree_ancestor_mask, tree_attention_mask
 from .oracle import LiveModelOracle, LiveNgramOracle
 from .replay import Feedback, _plan, _primary, _record
 from .tree import ROOT, DraftTree
@@ -42,14 +42,20 @@ STAT_FIELDS = ("io_seconds", "decode_seconds", "compute_seconds", "h2d_seconds",
 def full_tree_mask(prefix_len: int, parents: list[int], device, dtype) -> torch.Tensor:
     """Additive mask [1, 1, N, N], N = prefix_len + len(parents): causal over the
     prefix; each tree token sees the whole prefix, its ancestors and itself."""
-    n = len(parents)
-    N = prefix_len + n
+    N = prefix_len + len(parents)
     mask = torch.full((N, N), torch.finfo(dtype).min, dtype=dtype)
-    causal = torch.ones(prefix_len, prefix_len, dtype=torch.bool).tril()
-    mask[:prefix_len, :prefix_len].masked_fill_(causal, 0)
-    if n:
-        mask[prefix_len:] = tree_attention_mask(parents, prefix_len, prefix_len, "cpu",
-                                                dtype)[0, 0]
+    if os.environ.get("AFTERIMAGE_FAST_VERIFY_MASK") == "0":
+        causal = torch.ones(prefix_len, prefix_len, dtype=torch.bool).tril()
+        mask[:prefix_len, :prefix_len].masked_fill_(causal, 0)
+        if parents:
+            mask[prefix_len:] = tree_attention_mask(parents, prefix_len, prefix_len, "cpu",
+                                                     dtype)[0, 0]
+        return mask.to(device)[None, None]
+
+    mask[:prefix_len, :prefix_len].triu_(diagonal=1)
+    if parents:
+        mask[prefix_len:, :prefix_len] = 0
+        mask[prefix_len:, prefix_len:].masked_fill_(tree_ancestor_mask(parents), 0)
     return mask.to(device)[None, None]
 
 
@@ -177,7 +183,8 @@ def live_case(planner, oracles, target: LiveTarget, prompt_ids: list[int], case_
               task: str = "", max_tokens: int | None = None, temperature: float = 0.0,
               seed: int = 0, on_pass=None, follow=None, tie_gap: float = 0.5,
               eos_ids=(), *, reference=None, continue_ties: bool = True,
-              fixed_tokens: bool = False, capture=None, on_mismatch=None) -> list:
+              fixed_tokens: bool = False, capture=None, on_mismatch=None,
+              natural_eos: bool = False, output_ids: list[int] | None = None) -> list:
     """Generate ``prompt``'s answer with ``planner`` choosing every tree and ``target``
     verifying it. Oracles must be built over the reference text of the same target
     (the drafters read the committed text from them; while the run is exact, the
@@ -192,11 +199,15 @@ def live_case(planner, oracles, target: LiveTarget, prompt_ids: list[int], case_
     online = reference is not None
     ref = reference if online else _primary(oracles).ref
     ref = ref if max_tokens is None else ref[:max_tokens]
-    limit = max_tokens if fixed_tokens and max_tokens is not None else len(ref)
+    if natural_eos and (not online or fixed_tokens or not eos_ids or not max_tokens or max_tokens < 1):
+        raise ValueError("natural EOS requires online decoding, EOS IDs and a positive cap")
+    limit = max_tokens if (fixed_tokens or natural_eos) and max_tokens is not None else len(ref)
     planner.reset(case_id)
     records = []
     pos, catchup = 0, 1
-    generated: list[int] = []
+    generated: list[int] = [] if output_ids is None else output_ids
+    if generated:
+        raise ValueError("output_ids must start empty")
     diverged = False
     while pos < limit:
         tree, ctx, planner_s = _plan(planner, oracles, pos, records, catchup, case_id, "full")
@@ -251,13 +262,14 @@ def live_case(planner, oracles, target: LiveTarget, prompt_ids: list[int], case_
                   if tree.depths[i] - 1 < limit - pos else None
                   for i, par in enumerate(tree.parents)]
         planner.observe(ctx, Feedback(pos, tree, accepted, committed, labels, "full"))
+        # Keep the final committed block even if a mismatch ends this request.
+        generated += committed
         if exact is False:
             tie = notes["mismatch_logit_gap"] is not None and \
                 notes["mismatch_logit_gap"] <= tie_gap
             if not tie or (not continue_ties if online else follow is None):
                 break
             diverged = True
-        generated += committed
         pos += len(committed)
         catchup = len(committed)
         if (online or diverged) and ended is not None:
@@ -335,7 +347,8 @@ def run_live(out_dir: pathlib.Path, target: LiveTarget, draft_lms, cases, method
              trace_engine=None, log=print, follow_ties: bool = True,
              eos_ids=(), fixed_tokens: bool = False, order_seed: int | None = None,
              capture_trees: bool = False, metadata: dict | None = None,
-             audit_mismatches: bool = False, resume: bool = False) -> dict:
+             audit_mismatches: bool = False, resume: bool = False,
+             natural_eos: bool = False) -> dict:
     """Live runs of ``method_specs`` on ``cases``. ``profiles`` (name -> CostProfile)
     resolve ``@profile`` specs and give the model prediction; learned methods are fitted
     on ``calib_cases`` first (replay, no target). With ``trace_engine`` (the streamed
@@ -344,6 +357,14 @@ def run_live(out_dir: pathlib.Path, target: LiveTarget, draft_lms, cases, method
     from .guard import conditions, ready_for_timing, spill_flags, wait_if_paused
     from .planners import make_planner
     from .run import calibrate, release, source_name, train_planners
+    if natural_eos:
+        if fixed_tokens or not eos_ids or not max_tokens or max_tokens < 1 or temperature != 0:
+            raise ValueError("natural EOS requires greedy decoding, EOS IDs and a positive cap")
+        for case in cases:
+            ref = case.ref_ids[:max_tokens]
+            if not ref or (len(ref) < max_tokens and ref[-1] not in eos_ids) or any(
+                    token in eos_ids for token in ref[:-1]):
+                raise ValueError(f"{case.case_id}: reference must end at EOS or the shared cap")
     out_dir.mkdir(parents=True, exist_ok=True)
     roots = [out_dir, out_dir.parent]  # `speclab.py pause` on the run or its campaign
     outer = target.before_pass
@@ -384,6 +405,10 @@ def run_live(out_dir: pathlib.Path, target: LiveTarget, draft_lms, cases, method
         # crash) left passes without a request line: drop them and run it again
         requests = [json.loads(line) for line in
                     request_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+        if any(bool(r.get("natural_eos")) != natural_eos or
+               (natural_eos and (r["requested_tokens"] != max_tokens or
+                                 r.get("eos_ids") != sorted(eos_ids))) for r in requests):
+            raise ValueError("cannot resume with a different EOS policy or cap")
         done = {(r["method"], r["case_id"]) for r in requests}
         if trace_path.exists():
             records = [r for r in (json.loads(line) for line in trace_path.read_text(
@@ -431,6 +456,7 @@ def run_live(out_dir: pathlib.Path, target: LiveTarget, draft_lms, cases, method
                     trace_engine.reset_measurement_trace()
                 t0 = time.perf_counter()
                 emission_times, trees = [], []
+                output_ids = [] if natural_eos or capture_trees else None
                 oracles = {source_name(lm): LiveModelOracle(lm, case.prompt_ids)
                            for lm in draft_lms if planner.family != "ar"}
                 if ngram or not oracles:
@@ -456,6 +482,7 @@ def run_live(out_dir: pathlib.Path, target: LiveTarget, draft_lms, cases, method
                                      eos_ids=() if fixed_tokens else eos_ids,
                                      reference=case.ref_ids, continue_ties=follow_ties,
                                      fixed_tokens=fixed_tokens,
+                                     natural_eos=natural_eos, output_ids=output_ids,
                                      capture=capture if capture_trees else None,
                                      on_mismatch=remember if audit_mismatches else None)
                 finally:
@@ -472,7 +499,7 @@ def run_live(out_dir: pathlib.Path, target: LiveTarget, draft_lms, cases, method
                     f.write(json.dumps(r.to_json()) + "\n")
                     records.append(r.to_json())
                 tok = sum(r.committed for r in recs)
-                requested = max_tokens if fixed_tokens else len(case.ref_ids[:max_tokens])
+                requested = max_tokens if fixed_tokens or natural_eos else len(case.ref_ids[:max_tokens])
                 flags = sorted(set(before_flags).union(
                     flag for rec in recs for flag in rec.notes.get("flags", ())))
                 request = {"method": planner.name, "case_id": case.case_id, "task": case.task,
@@ -496,6 +523,14 @@ def run_live(out_dir: pathlib.Path, target: LiveTarget, draft_lms, cases, method
                                r.exact is False and (r.notes["mismatch_logit_gap"] is None or
                                                      r.notes["mismatch_logit_gap"] > 0.5) for r in recs),
                            "bytes_read": sum(r.notes.get("bytes_read", 0) for r in recs)}
+                if output_ids is not None:
+                    request["generated_token_ids"] = output_ids
+                    request["reference_sequence_match"] = output_ids == list(case.ref_ids[:max_tokens])
+                if natural_eos:
+                    reached_eos = bool(output_ids and output_ids[-1] in eos_ids)
+                    request.update(natural_eos=True, eos_ids=sorted(eos_ids),
+                                   complete=(reached_eos or tok == requested),
+                                   end_reason="eos" if reached_eos else "cap" if tok == requested else "abort")
                 if capture_trees:
                     request["trees"] = trees
                 requests.append(request)

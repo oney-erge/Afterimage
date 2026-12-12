@@ -94,11 +94,19 @@ def cmd_corpus(args) -> int:
     from afterimage.speclab.models import CausalLM
 
     tok = AutoTokenizer.from_pretrained(args.target)
-    lm = CausalLM.load(args.target, device=args.device, dtype=args.dtype)
+    if args.reference_gpu_gib is not None:
+        if args.device != "cuda" or args.dtype != "bfloat16":
+            raise ValueError("bounded references require --device cuda --dtype bfloat16")
+        lm = CausalLM.reference(args.target, args.reference_gpu_gib)
+    else:
+        lm = CausalLM.load(args.target, device=args.device, dtype=args.dtype)
     prompts = corpus_mod.load_prompts(args.prompts)
     data = corpus_mod.collect(lm, tok, prompts, args.max_new,
                               temperature=args.temperature, base_seed=args.seed)
     data["prompts"] = args.prompts
+    if args.reference_gpu_gib is not None:
+        data["reference_gpu_gib"] = args.reference_gpu_gib
+        data["reference_device_map"] = {k: str(v) for k, v in lm.model.hf_device_map.items()}
     out = pathlib.Path(args.out)
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps(data), encoding="utf-8")
@@ -578,6 +586,8 @@ def cmd_live(args) -> int:
         raise ValueError("--fixed-tokens requires --max-tokens")
     if args.fixed_tokens and args.reference_length:
         raise ValueError("choose fixed tokens or each prompt's reference length")
+    if args.natural_eos and (args.fixed_tokens or args.reference_length or not args.max_tokens):
+        raise ValueError("--natural-eos needs --max-tokens and no other length mode")
     if not args.draft and not args.bitsplit and not args.subspec and any(m != "ar" for m in methods):
         raise ValueError("live speculation requires --draft, --bitsplit or --subspec")
     if args.bitsplit and args.draft:
@@ -636,8 +646,10 @@ def cmd_live(args) -> int:
         for d in drafts:
             install_fused_norms(d.model, lambda: True)
     draft_bytes = torch.cuda.memory_allocated() - draft_start
-    context = max(len(c.prompt_ids) + min(len(c.ref_ids), args.max_tokens or len(c.ref_ids))
+    context = max(len(c.prompt_ids) + (args.max_tokens if args.natural_eos else
+                  min(len(c.ref_ids), args.max_tokens or len(c.ref_ids)))
                   for c in evaluation) + args.tree_workspace_nodes
+    context = max(context, args.min_context)
     target_budget = (args.vram_budget_gb or 8.0) if total_cap is None else total_cap - draft_bytes / 1e9
     if args.vram_budget_gb is not None:
         target_budget = min(target_budget, args.vram_budget_gb)
@@ -739,6 +751,8 @@ def cmd_live(args) -> int:
             ids = GenerationConfig.from_pretrained(args.model).eos_token_id
             eos.update(ids if isinstance(ids, list) else [ids] if ids is not None else [])
         except Exception as exc:
+            if args.natural_eos:
+                raise ValueError("cannot determine EOS IDs for natural-length decoding") from exc
             print("no end-of-text tokens (%s); runs end at the reference length" % exc)
         run_live(pathlib.Path(args.out), target, drafts, evaluation, methods, profiles,
                  temperature=float(meta.get("temperature") or 0.0), seeds=seeds,
@@ -747,10 +761,14 @@ def cmd_live(args) -> int:
                  follow_ties=not args.no_follow, eos_ids=() if args.reference_length else tuple(eos),
                  max_tokens=args.max_tokens,
                  fixed_tokens=args.fixed_tokens, order_seed=args.order_seed, resume=args.resume,
+                 natural_eos=args.natural_eos,
                  capture_trees=args.capture_trees,
                  audit_mismatches=args.audit_mismatches,
                  metadata={"vram_cap_gb": total_cap, "target_budget_gb": target_budget,
+                           "fast_verify_mask": os.environ.get("AFTERIMAGE_FAST_VERIFY_MASK") != "0",
                            "reference_length": args.reference_length,
+                           "natural_eos": args.natural_eos,
+                           "context_reserve": context,
                            "fit_corpus_sha256": hashlib.sha256(pathlib.Path(args.fit_corpus).read_bytes()).hexdigest()
                            if args.fit_corpus else None,
                            "draft_allocated_bytes": draft_bytes, "cache": "cold" if args.cold else "warm",
@@ -785,7 +803,8 @@ def cmd_verify_pair(args) -> int:
     from afterimage.runtime.w12_store import W12_SCHEMA_VERSION
     from afterimage.speclab.guard import conditions, spill_flags, write_provenance
     from afterimage.speclab.live import LiveTarget
-    from afterimage.speclab.live_comparison import read_requests, replay_verifier
+    from afterimage.speclab.live_comparison import (pin_refinement, read_requests, replay_verifier,
+                                                    tier_comparison)
 
     if args.max_passes < 1 or args.repeats < 1 or args.total_vram_gb <= 0:
         raise ValueError("verify-pair requires positive pass and repeat counts and a positive budget")
@@ -795,6 +814,9 @@ def cmd_verify_pair(args) -> int:
             or w12.get("w12_source_manifest_sha256") != hashlib.sha256(source).hexdigest()):
         raise ValueError("verify-pair needs a W12 store converted from the supplied standard store")
     requests = read_requests(pathlib.Path(args.requests), args.method)
+    if args.w12_host_gb is not None and (args.w12_host_gb <= 0 or not args.cold
+                                         or args.ram_budget_gb or args.repeats % 2):
+        raise ValueError("tier comparison needs positive host GB, cold SSD and even repeats")
     if args.cold:
         _cold_before_pass(None, True)
     if not torch.cuda.is_available():
@@ -805,6 +827,8 @@ def cmd_verify_pair(args) -> int:
     write_provenance(out, models=[args.model], stores=[args.standard_store, args.w12_store],
                      extra={"verify_pair": vars(args) | {"fn": None}})
     arms = [("standard", args.standard_store), ("w12", args.w12_store)]
+    if args.w12_host_gb is not None:
+        arms.append(("pinned", args.w12_store))
     all_rows = []
     for repetition in range(args.repeats):
         repeat = {}
@@ -816,8 +840,10 @@ def cmd_verify_pair(args) -> int:
                       if name == "standard" and args.placement_plan else {})
             with StreamingLosslessModel(args.model, store, config=EngineConfig(
                     vram_budget_gb=args.total_vram_gb, vram_cap_gb=args.total_vram_gb,
-                    ram_budget_gb=args.ram_budget_gb, vram_safety_margin_gb=args.workspace_gb,
+                    ram_budget_gb=args.w12_host_gb if name == "pinned" else args.ram_budget_gb,
+                    vram_safety_margin_gb=args.workspace_gb, max_context=args.min_context or None,
                     **frozen)) as engine:
+                pinned = pin_refinement(engine) if name == "pinned" else 0
                 target = LiveTarget.from_engine(engine, args.model)
                 target.before_pass = _cold_before_pass(engine, args.cold)
 
@@ -827,6 +853,8 @@ def cmd_verify_pair(args) -> int:
 
                 target.after_pass = after
                 repeat[name] = {"passes": replay_verifier(target, requests, args.max_passes),
+                                "pinned_bytes": pinned,
+                                "gpu_low": sorted(engine._w12_gpu_low) if name != "standard" else [],
                                 "placement": engine.representation_summary()}
             del target, engine
             gc.collect()
@@ -837,10 +865,12 @@ def cmd_verify_pair(args) -> int:
     result = {"repeats": all_rows, "paired_passes": len(pairs),
               "logit_mismatches": sum(a["logit_sha256"] != b["logit_sha256"] for a, b in pairs),
               "flagged_pairs": sum(bool(a["flags"] or b["flags"]) for a, b in pairs)}
+    if args.w12_host_gb is not None:
+        result["storage"] = tier_comparison(all_rows)
     (out / "verifier_pair.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
     print("%d verifier pairs, %d logit mismatches, %d flagged pairs"
           % (result["paired_passes"], result["logit_mismatches"], result["flagged_pairs"]))
-    return int(bool(result["logit_mismatches"]))
+    return int(bool(result["logit_mismatches"] or result.get("storage", {}).get("logit_mismatches")))
 
 
 def _matched_live_summaries(paths: list[pathlib.Path]) -> list[dict]:
@@ -983,7 +1013,12 @@ def main(argv=None) -> int:
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
 
-    from afterimage.speclab import feedback_screen
+    from afterimage.speclab import feedback_screen, m27
+    p = sub.add_parser("m27", help="CPU staging for the M27 study, or explicitly start GPU measurements")
+    p.add_argument("--campaign", type=pathlib.Path, default=CAMPAIGN)
+    p.add_argument("--execute", action="store_true", help="run the GPU stages after CPU validation")
+    p.add_argument("--m30", action="store_true", help="separate optional M30 study after M27 confirmation")
+    p.set_defaults(fn=m27.run)
     p = sub.add_parser("m05-screen", help="prepare the matched M05 screen on CPU, or start it explicitly")
     p.add_argument("--confirm", action="store_true",
                    help="run the reserved 120-prompt Qwen greedy test for the candidate selected by the screen")
@@ -1005,6 +1040,7 @@ def main(argv=None) -> int:
     p.set_defaults(fn=cmd_smoke)
 
     p = sub.add_parser("corpus", help="record the target's greedy text")
+    p.add_argument("--reference-gpu-gib", type=int, help="bound reference weights and offload overflow to CPU")
     common(p)
     p.add_argument("--target", required=True)
     p.add_argument("--prompts", default="specbench")
@@ -1155,6 +1191,10 @@ def main(argv=None) -> int:
     p.add_argument("--warm-profile", action="store_true", help="measure and save the warm cost curve on fit prompts")
     p.add_argument("--max-tokens", type=int, help="limit generated tokens per prompt")
     p.add_argument("--fixed-tokens", action="store_true", help="measure equal output lengths past EOS")
+    p.add_argument("--natural-eos", action="store_true",
+                   help="save output IDs, stop at the model's EOS or --max-tokens independently of reference length")
+    p.add_argument("--min-context", type=int, default=0,
+                   help="reserve at least this context across balanced prompt blocks, including tree slots")
     p.add_argument("--reference-length", action="store_true",
                    help="time each method for that prompt's recorded length, capped by --max-tokens")
     p.add_argument("--audit-mismatches", action="store_true",
@@ -1182,6 +1222,9 @@ def main(argv=None) -> int:
     p.add_argument("--model", default="Qwen/Qwen3-14B")
     p.add_argument("--standard-store", required=True)
     p.add_argument("--w12-store", required=True)
+    p.add_argument("--w12-host-gb", type=float,
+                   help="also verify with the same nonresident W12 planes pinned in host memory")
+    p.add_argument("--min-context", type=int, default=0, help="match the live run context reserve")
     p.add_argument("--requests", required=True, help="live_requests.jsonl produced with --capture-trees")
     p.add_argument("--method", required=True, help="select one method's trees from the capture")
     p.add_argument("--total-vram-gb", type=float, default=20.0)
@@ -1199,7 +1242,7 @@ def main(argv=None) -> int:
     p.add_argument("--out", required=True, help="write the frozen selection and calibration ranking")
     p.set_defaults(fn=cmd_select_live)
 
-    p = sub.add_parser("compare-live", help="pair equal-length requests and bootstrap the latency delta")
+    p = sub.add_parser("compare-live", help="analyse saved requests on CPU with paired timing and reference coverage")
     p.add_argument("--control", required=True, help="standard live output directory")
     p.add_argument("--candidate", required=True, help="W12 live output directory")
     p.add_argument("--control-method", required=True)

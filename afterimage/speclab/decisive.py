@@ -477,6 +477,7 @@ def final(cells: list[dict], geom: dict, times: PassTimes, live: dict, awq_bytes
                       "speedup_modelled_draft": paired,
                       "speedup_wall": None if red is None else 1.0 / (1.0 - red),
                       "speedup_wall_ci95": None if not ci else [1 / (1 - ci[0]), 1 / (1 - ci[1])],
+                      "output_length_sensitivity": wall["output_length_sensitivity"],
                       "exact": wall.get("exact_on_paired_requests"),
                       "verifier_errors": wall.get("verifier_errors"),
                       "tie_stops": wall.get("tie_stops"),
@@ -509,7 +510,7 @@ def final_report(stage_r: dict, fin: dict) -> str:
     L += report(stage_r).splitlines()[4:]
     L += ["", "## Stage L (live on the real streamed 14B at %g GB, held-out prompts)" % fin["V"], "",
           "| arm | planner | tokens/pass | mean pass (live) | model | live/model | "
-          "speed-up of ours (draft kernels modelled) [95 %] | speed-up of ours (wall) | "
+          "speed-up of ours (draft kernels modelled) [95 %] | speed-up of ours (wall) [95 %] | "
           "verifier errors; near-tie stops (theirs/ours); tokens checked against plain "
           "decoding (theirs/ours) |", "|---|---|---:|---:|---:|---:|---|---|---|"]
     o = fin["ours"]
@@ -517,19 +518,33 @@ def final_report(stage_r: dict, fin: dict) -> str:
              % (o["method"], o["tau"], o["mean_pass_s"], o["model_pass_s"], o["live_over_model"]))
     for name, row in fin["contenders"].items():
         p = row["speedup_modelled_draft"]
+        wall_ci = row.get("speedup_wall_ci95")
+        speedup_wall = "%.2fx" % row["speedup_wall"] if row["speedup_wall"] else "-"
+        if wall_ci:
+            speedup_wall += " [%.2f, %.2f] (%d prompts)" % (*wall_ci, row["paired_wall_cases"])
         L.append("| %s | %s | %.2f | %.2f s | %s | %s | %s | %s | %s |" % (
             name, row["method"], row["tau"], row["mean_pass_s"],
             "%.2f s" % row["model_pass_s"] if row["model_pass_s"] else "-",
             "%.2f" % row["live_over_model"] if row["live_over_model"] else "-",
             "%.2fx [%.2f, %.2f] (%d prompts)" % (p["speedup"], p["ci95"][0], p["ci95"][1], p["cases"])
             if p.get("cases") else "-",
-            "%.2fx" % row["speedup_wall"] if row["speedup_wall"] else "-",
+            speedup_wall,
             "%s; %s; %s" % (row.get("verifier_errors"),
                             "%d/%d" % (row["tie_stops"]["control"], row["tie_stops"]["candidate"])
                             if row.get("tie_stops") else "-",
                             "%.0f%%/%.0f%%" % (100 * row["tokens_checked_fraction"]["control"],
                                                100 * row["tokens_checked_fraction"]["candidate"])
                             if row.get("tokens_checked_fraction") else "-")))
+    sensitivity = [(name, row["output_length_sensitivity"]) for name, row in fin["contenders"].items()
+                   if row.get("output_length_sensitivity", {}).get("speedup") is not None]
+    if sensitivity:
+        L += ["", "Wall-clock sensitivity using actual output lengths on unflagged prompt pairs "
+              "without verifier errors, including requests shorter than the reference after a near tie:", ""]
+        for name, row in sensitivity:
+            interval = row["speedup_ci95"]
+            ci_text = " [%.2f, %.2f]" % tuple(interval) if interval else ""
+            L.append("- %s: %.2fx%s (%d prompts, %d with a shorter request after a near tie)"
+                     % (name, row["speedup"], ci_text, len(row["cases"]), len(row["short_after_tie_cases"])))
     L += ["", "Exactness: a verifier error (a committed token that differs from plain decoding "
           "beyond a near tie) anywhere in either arm fails stage L. A near-tie stop (logit gap "
           "<= 0.5 between two computation orders) is not an error; the run then follows the "

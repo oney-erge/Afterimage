@@ -20,6 +20,8 @@ on top of a generic autoregressive draft model:
                   cumulative draft probability; stop when the expected gain is small
 * ``specexec``    SpecExec: best-first by cumulative draft probability up to K
                   nodes, B expansions per draft call
+* ``quota``       divide a fixed path budget among children using calibrated
+                  rank probabilities conditional on draft confidence
 * ``cost-aware``  best-first that keeps the tree size with the best expected
                   tokens per second under a cost profile (CAST / Sequoia-hw idea)
 """
@@ -394,7 +396,14 @@ class SpecExec(Planner):
     family = "specexec"
 
     def __init__(self, k: int = 128, b: int = 16, dmax: int = 32, calls: int = 0):
-        super().__init__(**{"k": k, "b": b, **({"calls": calls} if calls else {})})
+        if dmax < 1:
+            raise ValueError("specexec dmax must be positive")
+        params = {"k": k, "b": b}
+        if dmax != 32:
+            params["dmax"] = dmax
+        if calls:
+            params["calls"] = calls
+        super().__init__(**params)
         self.k, self.b, self.dmax, self.calls = k, b, dmax, calls
 
     @property
@@ -893,7 +902,11 @@ def make_planner(spec: str, profiles: dict[str, CostProfile] | None = None) -> P
         return OptTree(n=int(kv.get("n", 64)), delta=float(kv.get("delta", 0.01)))
     if family == "specexec":
         return SpecExec(k=int(kv.get("k", 128)), b=int(kv.get("b", 16)),
-                        calls=int(kv.get("calls", 0)))
+                        dmax=int(kv.get("dmax", 32)), calls=int(kv.get("calls", 0)))
+    if family == "quota":
+        from .planners_quota import QuotaTree
+        return QuotaTree(depth=int(kv.get("depth", 48)), width=int(kv.get("width", 10)),
+                         mode=kv.get("mode", "confidence"))
     if family == "funnel":
         k = int(kv.get("k", 256))
         return Funnel(k=k, b=max(4, k // 8), keep=int(kv.get("keep", 64)),

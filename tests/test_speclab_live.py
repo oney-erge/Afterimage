@@ -51,6 +51,14 @@ def test_full_tree_mask_is_causal_on_the_prefix_and_ancestral_on_the_tree():
     assert allow[5].tolist() == [True, True, True, False, False, True]  # sibling root
 
 
+@pytest.mark.parametrize("parents", [[], [ROOT, 0, ROOT, 2, 1]])
+def test_full_tree_mask_preserves_bfloat16_additive_values(parents, monkeypatch):
+    monkeypatch.setenv("AFTERIMAGE_FAST_VERIFY_MASK", "0")
+    expected = full_tree_mask(23, parents, "cpu", torch.bfloat16)
+    monkeypatch.delenv("AFTERIMAGE_FAST_VERIFY_MASK")
+    assert torch.equal(full_tree_mask(23, parents, "cpu", torch.bfloat16), expected)
+
+
 def test_masked_tree_pass_matches_sequential_forward_of_each_path():
     target, _ = pair()
     live = LiveTarget.from_hf(target.model)
@@ -168,6 +176,43 @@ def test_paired_live_requests_exclude_incomplete_and_flagged_prompts():
     assert ranked[0]["run"] == "w12" and ranked[0]["cases"] == ["a", "b"]
 
 
+def test_wall_sensitivity_uses_common_prompts_at_their_actual_output_lengths():
+    from afterimage.speclab.live_comparison import compare_requests
+
+    def request(seconds, tokens, **kwargs):
+        return {"request_seconds": seconds, "flags": [], "complete": True,
+                "committed_tokens": tokens, "reference_tokens_checked": tokens,
+                "reference_divergences": 0, "other_mismatches": 0, **kwargs}
+
+    control = {"a": request(10, 10), "b": request(20, 20), "c": request(20, 20),
+               "d": request(1, 10), "e": request(1, 10)}
+    candidate = {"a": request(5, 10),
+                 "b": request(10, 10, reference_tokens_checked=4, reference_divergences=1, complete=False),
+                 "c": request(1, 1, other_mismatches=1),
+                 "d": request(1, 1, complete=False)}
+    result = compare_requests(control, candidate)
+    assert result["paired_cases"] == ["a"]
+    assert result["latency_reduction"] == 0.5
+    assert result["output_length_sensitivity"] == {
+        "cases": ["a", "b"], "short_after_tie_cases": ["b"],
+        "tokens_per_second": {"control": 1.0, "candidate": 4 / 3},
+        "speedup": 4 / 3, "speedup_ci95": [1, 2]}
+    assert result["reference_coverage"]["candidate"] == {
+        "requests": 4, "checked_tokens": 16, "committed_tokens": 22,
+        "exact_complete_requests": 1}
+
+
+def test_inter_emission_latency_exposes_pauses_between_token_bursts():
+    from afterimage.speclab.live_comparison import _request_timing
+
+    requests = [{"time_to_first_token_seconds": 1.0, "emissions": [(1.0, 40), (3.0, 40)]}
+                for _ in range(20)]
+    result = _request_timing(requests)
+    assert result["median_first_token_seconds"] == 1.0
+    assert result["inter_token_p95_seconds"] == 0.0
+    assert result["inter_emission_p95_seconds"] == 2.0
+
+
 def test_live_runner_records_complete_timed_requests_and_capture(tmp_path, monkeypatch):
     import json
 
@@ -190,6 +235,72 @@ def test_live_runner_records_complete_timed_requests_and_capture(tmp_path, monke
         assert 0 < request["time_to_first_token_seconds"] <= request["request_seconds"]
         assert request["request_seconds"] <= request["request_wall_seconds"]
         assert result["methods"][request["method"]]["request_s_per_token"] > 0
+
+
+def test_natural_eos_and_offline_audit_survive_a_different_reference_length(tmp_path, monkeypatch):
+    import hashlib
+    import json
+
+    from afterimage.speclab import guard
+    from afterimage.speclab.corpus import load_corpus
+    from afterimage.speclab.live import run_live
+    from afterimage.speclab.output_audit import audit_run, check_tokens
+
+    monkeypatch.setattr(guard, "conditions", lambda: {})
+    target, _ = pair()
+    prompt = [2, 4, 8]
+    greedy = target.greedy(prompt, 6)
+    # Simulate a saved reference ending at a competing first choice.
+    scores = target.sequential_logits(prompt)[-1]
+    eos = next(int(i) for i in scores.argsort(descending=True) if int(i) not in greedy)
+    assert scores.max() - scores[eos] <= 0.5
+    corpus = tmp_path / "ref.json"
+    corpus.write_text(json.dumps({"target_model": target.name, "temperature": 0,
+                                  "corpus": [{"case_id": "x", "prompt_token_ids": prompt,
+                                              "generated_token_ids": [eos]}]}))
+    _, cases = load_corpus(corpus)
+    meta = {"corpus_sha256": hashlib.sha256(corpus.read_bytes()).hexdigest()}
+    run_live(tmp_path, LiveTarget.from_hf(target.model), [], cases, ["ar"], {},
+             max_tokens=6, natural_eos=True, eos_ids=(eos,), metadata=meta)
+    req = json.loads((tmp_path / "live_requests.jsonl").read_text())
+    assert req["generated_token_ids"] == greedy
+    assert req["end_reason"] == "cap" and req["complete"]
+    assert req["reference_tokens_checked"] == 1 and not req["reference_sequence_match"]
+    row, = audit_run(target, corpus, tmp_path)
+    assert row["checked"] == 6 and row["mismatches"] == 0
+    # Force a wrong first token, then generate the suffix from the actual prefix.
+    changed = [eos] + target.greedy(prompt + [eos], 4)
+    changed[-1] = (changed[-1] + 1) % scores.numel()
+    result = check_tokens(target, prompt, changed)
+    assert [d["position"] for d in result["differences"]] == [0, 4]
+    with pytest.raises(ValueError, match="cannot resume"):
+        run_live(tmp_path, LiveTarget.from_hf(target.model), [], cases, ["ar"], {},
+                 max_tokens=5, natural_eos=True, eos_ids=(eos,), resume=True)
+    corpus.write_text("{}")
+    with pytest.raises(ValueError, match="digest"):
+        audit_run(target, corpus, tmp_path)
+
+
+def test_natural_eos_stops_early_and_rejects_truncated_references(tmp_path, monkeypatch):
+    import json
+
+    from afterimage.speclab import guard
+    from afterimage.speclab.corpus import Case
+    from afterimage.speclab.live import run_live
+
+    monkeypatch.setattr(guard, "conditions", lambda: {})
+    target, draft = pair()
+    prompt = [2, 4, 8]
+    token, = target.greedy(prompt, 1)
+    case = Case("eos", "task", prompt, [token])
+    run_live(tmp_path, LiveTarget.from_hf(target.model), [draft], [case], ["chain:k=4"], {},
+             max_tokens=6, natural_eos=True, eos_ids=(token,))
+    req = json.loads((tmp_path / "live_requests.jsonl").read_text())
+    assert req["generated_token_ids"] == [token] and req["reference_sequence_match"]
+    assert req["end_reason"] == "eos" and req["complete"]
+    with pytest.raises(ValueError, match="end at EOS"):
+        run_live(tmp_path, LiveTarget.from_hf(target.model), [], [case], ["ar"], {},
+                 max_tokens=6, natural_eos=True, eos_ids=(token + 1,))
 
 
 def test_feedback_screen_trains_and_times_every_arm_on_cpu(tmp_path, monkeypatch):

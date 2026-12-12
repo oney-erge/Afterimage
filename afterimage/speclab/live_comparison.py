@@ -47,37 +47,48 @@ def rank_calibration(arms: dict[tuple[str, str], dict]) -> list[dict]:
 
 
 def compare_requests(control: dict, candidate: dict, seed: int = 0) -> dict:
+    """Report equal-length pairs and an output-length sensitivity comparison."""
     excluded = {}
     paired = []
+    comparable = []
     for case in sorted(control.keys() | candidate.keys()):
         a, b = control.get(case), candidate.get(case)
         if a is None or b is None:
             excluded[case] = "missing arm"
         elif a["flags"] or b["flags"]:
             excluded[case] = "timing flag in a paired request"
-        elif (not a["complete"] or not b["complete"]
-              or not 0 < a["committed_tokens"] == b["committed_tokens"]):
+        elif min(a["committed_tokens"], b["committed_tokens"]) <= 0:
             excluded[case] = "unequal or incomplete token count"
         elif a["other_mismatches"] or b["other_mismatches"]:
             excluded[case] = "reference mismatch outside the tie threshold"
         else:
-            paired.append(case)
+            # Legacy rows mark a request complete only if it matched the reference
+            # length. Keep shorter outputs following a near tie in the sensitivity.
+            if all(r["complete"] or r.get("reference_divergences") for r in (a, b)):
+                comparable.append(case)
+            if a["complete"] and b["complete"] and a["committed_tokens"] == b["committed_tokens"]:
+                paired.append(case)
+            else:
+                excluded[case] = "unequal or incomplete token count"
     # exactness of the verifier, over every request of both arms (paired or not): a
     # mismatch beyond the tie threshold anywhere is a verifier error. A near-tie stop
     # (logit gap <= 0.5 between two computation orders) is not; its later tokens follow
     # the target's own live text unchecked, and are counted here
-    rows = [r for arm in (control, candidate) for r in arm.values()]
+    arms = {"control": control, "candidate": candidate}
+    rows = [r for arm in arms.values() for r in arm.values()]
+    coverage = {name: _reference_coverage(list(arm.values())) for name, arm in arms.items()}
     checking = {"verifier_errors": sum(1 for r in rows if r.get("other_mismatches")),
                 "tie_stops": {name: sum(1 for r in arm.values() if r.get("reference_divergences"))
-                              for name, arm in (("control", control), ("candidate", candidate))},
+                              for name, arm in arms.items()},
                 "tokens_checked_fraction": {
-                    name: (sum(r.get("reference_tokens_checked", 0) for r in arm.values())
-                           / max(1, sum(r["committed_tokens"] for r in arm.values())))
-                    for name, arm in (("control", control), ("candidate", candidate))}}
+                    name: counts["checked_tokens"] / max(1, counts["committed_tokens"])
+                    for name, counts in coverage.items()},
+                "reference_coverage": coverage}
     result = {"paired_cases": paired, "excluded_cases": excluded, **checking,
               "control_s_per_token": None, "candidate_s_per_token": None,
               "latency_reduction": None, "latency_reduction_ci95": None,
-              "passes_latency_gate": False, "exact_on_paired_requests": False}
+              "passes_latency_gate": False, "exact_on_paired_requests": False,
+              "output_length_sensitivity": _output_length_sensitivity(arms, comparable, seed)}
     if not paired:
         return result
     tokens = sum(control[key]["committed_tokens"] for key in paired)
@@ -104,21 +115,115 @@ def compare_requests(control: dict, candidate: dict, seed: int = 0) -> dict:
     return result
 
 
+def _reference_coverage(requests: list[dict]) -> dict:
+    return {"requests": len(requests),
+            "checked_tokens": sum(r.get("reference_tokens_checked", 0) for r in requests),
+            "committed_tokens": sum(r["committed_tokens"] for r in requests),
+            "exact_complete_requests": sum(
+                r["complete"] and r["committed_tokens"] > 0
+                and r.get("reference_divergences") == 0 and not r.get("other_mismatches")
+                and r.get("reference_tokens_checked") == r["committed_tokens"] for r in requests)}
+
+
+def _output_length_sensitivity(arms: dict, cases: list[str], seed: int) -> dict:
+    # Resample prompt pairs so lengths and times move together.
+    cases = [case for case in cases if all(
+        np.isfinite(arm[case]["request_seconds"]) and arm[case]["request_seconds"] > 0
+        for arm in arms.values())]
+    short_after_tie = [case for case in cases if any(not arm[case]["complete"] for arm in arms.values())]
+    result = {"cases": cases, "short_after_tie_cases": short_after_tie,
+              "tokens_per_second": None, "speedup": None, "speedup_ci95": None}
+    if not cases:
+        return result
+    counts = {name: np.array([arm[case]["committed_tokens"] for case in cases])
+              for name, arm in arms.items()}
+    times = {name: np.array([arm[case]["request_seconds"] for case in cases])
+             for name, arm in arms.items()}
+    rates = {name: float(counts[name].sum() / times[name].sum()) for name in arms}
+    result.update(tokens_per_second=rates, speedup=rates["candidate"] / rates["control"])
+    if len(cases) >= 2:
+        def speedup(idx):
+            a = counts["control"][idx].sum() / times["control"][idx].sum()
+            b = counts["candidate"][idx].sum() / times["candidate"][idx].sum()
+            return b / a
+
+        result["speedup_ci95"] = list(_bootstrap(speedup, len(cases), 2000,
+                                                 np.random.default_rng(seed)))
+    return result
+
+
 def _request_timing(requests: list[dict]) -> dict:
     first = [r["time_to_first_token_seconds"] for r in requests
              if r.get("time_to_first_token_seconds") is not None]
-    gaps = []
+    emission_gaps = []
+    simultaneous_tokens = 0
     for r in requests:
         emissions = r.get("emissions", [])
         for i, (stamp, count) in enumerate(emissions):
             if i:
-                gaps.append(stamp - emissions[i - 1][0])
-            gaps.extend([0.0] * (count - 1))
+                emission_gaps.append(stamp - emissions[i - 1][0])
+            simultaneous_tokens += count - 1
+    gaps = emission_gaps + [0.0] * simultaneous_tokens
     return {"median_first_token_seconds": float(np.median(first)) if first else None,
+            "inter_emission_p95_seconds": float(np.percentile(emission_gaps, 95))
+            if len(emission_gaps) >= 20 else None,
             "inter_token_p95_seconds": float(np.percentile(gaps, 95)) if len(gaps) >= 20 else None,
             "peak_allocated_bytes": max((r.get("peak_allocated_bytes") or 0 for r in requests)),
             "peak_driver_used_mib_sampled": max(
                 (r.get("peak_driver_used_mib_sampled") or 0 for r in requests))}
+
+
+def pin_refinement(engine) -> int:
+    """Fully preload the same non-GPU W12 bytes, outside verifier timing."""
+    layout = engine.representation_summary()
+    if layout.get("policy") != "w12_split" or layout["streamed_refinement_bytes"]:
+        raise ValueError("host control needs enough RAM for every nonresident W12 byte")
+    pinned = 0
+    for key in engine._w12_base:
+        if key in engine._w12_gpu_low:
+            continue
+        arrays = engine._ram_cache[key]
+        b = torch.as_tensor(arrays["b"])
+        if b.device.type != "cpu" or b.dtype != torch.uint8:
+            raise ValueError(f"unexpected host refinement for {key}")
+        arrays["b"] = b if b.is_pinned() else b.pin_memory()
+        if not arrays["b"].is_pinned():
+            raise RuntimeError("pageable fallback invalidates pinned RAM control")
+        pinned += b.numel()
+    if not pinned or pinned != layout["host_refinement_bytes"]:
+        raise ValueError("incorrect pinned W12 byte count")
+    return pinned
+
+
+def tier_comparison(repeats: list[dict]) -> dict:
+    """Compare complete verification paths at fixed prefix, tree and W12 placement."""
+    cold = host = 0.0
+    total = flagged = mismatches = 0
+    for repeat in repeats:
+        a, b = repeat["w12"], repeat["pinned"]
+        p, q = a["placement"], b["placement"]
+        if (any(p[k] != q[k] for k in ("resident_base_bytes", "gpu_refinement_bytes", "workspace_bytes"))
+                or p["host_refinement_bytes"] or q["streamed_refinement_bytes"]
+                or p["streamed_refinement_bytes"] != b["pinned_bytes"]
+                or a["gpu_low"] != b["gpu_low"] or a["passes"].keys() != b["passes"].keys()):
+            raise ValueError("W12 comparison changed the placement or workload")
+        for key, rows in a["passes"].items():
+            for x, y in zip(rows, b["passes"][key], strict=True):
+                if (any(x[k] != y[k] for k in ("nodes", "prefix_tokens", "h2d_bytes"))
+                        or not x["bytes_read"] or y["bytes_read"] != 0
+                        or not min(x["target_seconds"], y["target_seconds"]) > 0):
+                    raise ValueError("W12 storage control has unequal work or incorrect reads")
+                flagged += bool(x["flags"] or y["flags"])
+                mismatches += x["logit_sha256"] != y["logit_sha256"]
+                total += 1
+                cold += x["target_seconds"]
+                host += y["target_seconds"]
+    if not total:
+        raise ValueError("no paired W12 passes")
+    return {"pairs": total, "flagged_pairs": flagged, "logit_mismatches": mismatches,
+            "ssd_seconds": cold, "pinned_seconds": host,
+            "additional_seconds_per_pass": (cold - host) / total,
+            "ssd_over_pinned": cold / host if not (flagged or mismatches) else None}
 
 
 def replay_verifier(target, requests: dict, max_passes: int) -> dict:
@@ -143,6 +248,8 @@ def replay_verifier(target, requests: dict, max_passes: int) -> dict:
                          "logit_sha256": digest.hexdigest(), "target_seconds": seconds,
                          "bytes_read": stats.get("bytes_read"),
                          "storage_extent_bytes": stats.get("storage_extent_bytes"),
+                         "io_seconds": stats.get("io_seconds"),
+                         "decode_seconds": stats.get("decode_seconds"),
                          "h2d_bytes": stats.get("h2d_bytes"),
                          "gpu": stats.get("gpu"), "flags": stats.get("flags", []),
                          "probe_wall_seconds": time.perf_counter() - start})

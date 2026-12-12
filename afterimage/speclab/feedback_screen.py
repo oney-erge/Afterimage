@@ -64,6 +64,40 @@ def partition(seen, prompts):
     return screen, confirm
 
 
+def other_campaign_ids(root, out):
+    """Exclude collected references and prompt reservations outside this campaign."""
+    seen = set()
+    out = out.resolve()
+    for path in root.rglob("*.json"):
+        if (path.name != "corpus.json" and path.parent.name != "corpora"
+                and not path.name.endswith("-reference.json")):
+            continue
+        if not path.resolve().is_relative_to(out):
+            _, cases = corpus.load_corpus(path)
+            seen.update(c.case_id for c in cases)
+    for path in root.rglob("*-prompts.jsonl"):
+        if not path.resolve().is_relative_to(out):
+            seen.update(p.case_id for p in corpus.load_prompts("jsonl:" + str(path)))
+    return seen
+
+
+def planner_split(out, seen, prompts):
+    manifest_path = out / "manifest.json"
+    if not manifest_path.is_file():
+        return partition(seen, prompts)
+    # New, unrelated experiments may have changed the pool since the first draw.
+    # Rebuild the rows in their frozen order so freeze() still checks the text.
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    reserved = set(manifest["screen"] + manifest["confirm"])
+    if (len(manifest["screen"]), len(manifest["confirm"]), len(reserved)) != (60, 120, 180):
+        raise ValueError("Expected 60 screen and 120 confirmation IDs with no duplicates")
+    overlap = sorted(reserved & seen)
+    if overlap:
+        raise ValueError(f"Frozen planner prompts also appear in another campaign: {', '.join(overlap)}")
+    by_id = {p.case_id: p for p in prompts}
+    return ([by_id[i] for i in manifest["screen"]], [by_id[i] for i in manifest["confirm"]])
+
+
 def prepare(out, store):
     from huggingface_hub import try_to_load_from_cache
     out.mkdir(parents=True, exist_ok=True)
@@ -84,13 +118,8 @@ def prepare(out, store):
         raise ValueError("expected the disjoint 24 pilot and 12 tuning prompts")
     if any(m["target_model"] != TARGET or m["temperature"] != 0 for m in (fit_meta, tune_meta)):
         raise ValueError("training and tuning must use greedy Qwen3-14B references")
-    seen = set()
-    for path in ROOT.rglob("*.json"):
-        if (path.name != "corpus.json" and path.parent.name != "corpora") or out in path.parents:
-            continue
-        _, cases = corpus.load_corpus(path)
-        seen.update(c.case_id for c in cases)
-    screen, confirm = partition(seen, corpus.load_prompts("specbench"))
+    seen = other_campaign_ids(ROOT, out)
+    screen, confirm = planner_split(out, seen, corpus.load_prompts("specbench"))
     for stage, prompts in (("screen", screen), ("confirm", confirm)):
         rows = [json.dumps({"id": p.case_id, "task": p.task, "prompt": p.text}, ensure_ascii=False)
                 for p in prompts]
@@ -203,6 +232,7 @@ def run(args):
         _check_live_gpu(30.0)
         partial = out / f"{stage}-reference.partial.json"
         command("corpus", "--target", TARGET, "--device", "cuda", "--dtype", "bfloat16",
+                "--reference-gpu-gib", 18,
                 "--prompts", "jsonl:" + str(out / f"{stage}-prompts.jsonl"),
                 "--max-new", manifest["max_new"], "--out", partial)
         partial.replace(ref)

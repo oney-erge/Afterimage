@@ -5,6 +5,11 @@ running supported BF16 language models under limited GPU memory. Package code
 lives under `afterimage/` (a flat layout, not `src/`); tests and benchmark
 evidence must distinguish measured results from projections.
 
+For work on the speculative-decoding paper, start with
+`paper/paper2-speculation/PLAN.md` when the local manuscript workspace is
+available. Its opening section gives the current experiment order and links
+to the evidence for each comparison. The manuscript workspace is gitignored.
+
 ## Focused commands
 
 Lifecycle owners and recovery are documented in `docs/STATE_MACHINES.md`.

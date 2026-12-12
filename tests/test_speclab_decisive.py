@@ -111,3 +111,5 @@ def test_live_stage_calibrates_the_model_and_pairs_requests(tmp_path):
     stage_r = decisive.analyze(cells, GEOM, t, (16.0, 20.0), awq_bytes=8.42e9, n_boot=100)
     text = decisive.final_report(stage_r, fin)
     assert "Verdict" in text and "Stage L" in text and "recomputed with the live pass times" in text
+    assert "speed-up of ours (wall) [95 %]" in text
+    assert "Wall-clock sensitivity using actual output lengths" in text

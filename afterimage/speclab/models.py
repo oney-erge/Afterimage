@@ -79,15 +79,9 @@ def choose(logits_row: torch.Tensor, temperature: float, seed: int, step: int) -
     return int((logits_row.float() / temperature + g).argmax())
 
 
-def tree_attention_mask(parents: list[int], prefix_len: int, cache_len: int,
-                        device, dtype: torch.dtype) -> torch.Tensor:
-    """Additive 4D mask [1, 1, n, cache_len + n] for tree tokens appended after
-    a cache of ``cache_len`` positions, of which only the first ``prefix_len``
-    are visible. 0 = attend, dtype-min = masked."""
+def tree_ancestor_mask(parents: list[int]) -> torch.Tensor:
+    """CPU boolean mask of each tree node's ancestors and the node itself."""
     n = len(parents)
-    # ancestor-or-self sets on the host (n x n, row copies), the wide mask on the device:
-    # the same values as building every (n, cache_len + n) row on the host, without
-    # the per-node host work on long caches
     tree = np.zeros((n, n), dtype=bool)
     for i, p in enumerate(parents):
         if p >= i:
@@ -95,9 +89,20 @@ def tree_attention_mask(parents: list[int], prefix_len: int, cache_len: int,
         if p != ROOT:
             tree[i] = tree[p]
         tree[i, i] = True
+    return torch.from_numpy(tree)
+
+
+def tree_attention_mask(parents: list[int], prefix_len: int, cache_len: int,
+                        device, dtype: torch.dtype) -> torch.Tensor:
+    """Additive 4D mask [1, 1, n, cache_len + n] for tree tokens appended after
+    a cache of ``cache_len`` positions, of which only the first ``prefix_len``
+    are visible. 0 = attend, dtype-min = masked."""
+    n = len(parents)
+    # Build only the tree block on the host. The wide mask stays on the device.
+    tree = tree_ancestor_mask(parents)
     mask = torch.full((n, cache_len + n), torch.finfo(dtype).min, dtype=dtype, device=device)
     mask[:, :prefix_len] = 0
-    mask[:, cache_len:].masked_fill_(torch.from_numpy(tree).to(device), 0)
+    mask[:, cache_len:].masked_fill_(tree.to(device), 0)
     return mask[None, None]
 
 
@@ -134,6 +139,21 @@ class CausalLM:
     @property
     def dtype(self) -> torch.dtype:
         return next(self.model.parameters()).dtype
+
+    @classmethod
+    def reference(cls, name: str, gpu_gib: int):
+        """Use the same bounded, incremental BF16 target for generation and audits."""
+        from transformers import AutoModelForCausalLM
+
+        if not 1 <= gpu_gib <= 18:
+            raise ValueError("reference weights must fit in 1 to 18 GiB on device")
+        model = AutoModelForCausalLM.from_pretrained(
+            name, dtype=torch.bfloat16, attn_implementation="sdpa", local_files_only=True,
+            device_map="auto", max_memory={0: gpu_gib << 30, "cpu": 20 << 30})
+        devices = set(model.hf_device_map.values())
+        if "disk" in devices or next(model.parameters()).device.type != "cuda":
+            raise ValueError("bounded reference requires CUDA inputs and no disk-offloaded modules")
+        return cls(model, name=name)
 
     @classmethod
     def load(cls, name_or_path: str, device: str = "auto", dtype: str = "auto",
