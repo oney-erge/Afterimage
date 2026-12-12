@@ -21,6 +21,12 @@ bytes (analysis), because on-the-fly dequantization is not the kernel a deployme
 
 Spec: ``compact:Qwen/Qwen3-14B,kind=split,m=3`` / ``kind=int4`` /
 ``compact:Qwen/Qwen3-14B-AWQ,kind=awq``.
+
+Nested drafters (the precision study): a lower-precision target's own high bits, the way
+``split`` is for BF16. ``kind=fp8,m=M`` keeps sign, exponent and the top M of the three
+E4M3 mantissa bits of the FP8 target ``kind=fp8``; ``kind=awq,bits=B`` keeps the top B of
+each 4-bit AWQ code. ``mid=1`` sets the dropped bits to their midpoint instead of zero
+(for ``split`` too).
 """
 from __future__ import annotations
 
@@ -60,7 +66,28 @@ def parse_spec(spec: str) -> tuple[str, str, int]:
     m = int(kv.get("m", 3))
     if kind == "split" and not 0 <= m <= 7:
         raise ValueError("split keeps 0..7 mantissa bits")
+    if kind == "fp8" and not 0 <= m <= 3:
+        raise ValueError("fp8 keeps 0..3 mantissa bits")
+    if kind in ("awq", "int4") and not 1 <= int(kv.get("bits", 4)) <= 4:
+        raise ValueError("a nested 4-bit drafter keeps 1..4 bits of each code")
     return parts[0], kind, m
+
+
+def nesting(spec: str) -> dict | None:
+    """How a nested drafter reads its target's codes: {"keep": AND mask, "mid": OR bits}
+    on the E4M3 byte (fp8) or the 4-bit code (awq/int4), {"mid16": OR bits} on the BF16
+    pattern (split with mid=1). None for the full-precision format."""
+    _, kind, m = parse_spec(spec)
+    opts = spec_options(spec)
+    mid = opts.get("mid") == "1"
+    if kind == "fp8" and m < 3:
+        return {"keep": 0xF8 | (((1 << m) - 1) << (3 - m)), "mid": (1 << (2 - m)) if mid else 0}
+    if kind in ("awq", "int4") and int(opts.get("bits", 4)) < 4:
+        b = int(opts["bits"])
+        return {"keep": (0xF << (4 - b)) & 0xF, "mid": (1 << (3 - b)) if mid else 0}
+    if kind == "split" and mid and m < 7:
+        return {"mid16": 1 << (6 - m)}
+    return None
 
 
 def spec_options(spec: str) -> dict:
@@ -77,7 +104,14 @@ def display_name(spec: str) -> str:
         return "%s-rd%g%s" % (base, float(opts["budget_gb"]), "w" if opts.get("act") == "0" else "")
     if kind == "subspec":
         return "%s-subspec%d" % (base, int(opts["exact_layers"]))
-    return "%s-hi%dt" % (base, m) if kind == "split" else "%s-%scopy" % (base, kind)
+    mid = "mid" if opts.get("mid") == "1" else ""
+    if kind == "split":
+        return "%s-hi%d%s" % (base, m, mid or "t")
+    if kind == "fp8" and m < 3:
+        return "%s-fp8m%d%s" % (base, m, mid)
+    if kind in ("awq", "int4") and int(opts.get("bits", 4)) < 4:
+        return "%s-%s%d%s" % (base, kind, int(opts["bits"]), mid)
+    return "%s-%scopy" % (base, kind)
 
 
 def nominal_bits(spec: str) -> float:
@@ -87,7 +121,14 @@ def nominal_bits(spec: str) -> float:
     if kind == "subspec":     # mixed: exact BF16 layers and 4-bit substitutes
         k = int(spec_options(spec)["exact_layers"]) / 40.0
         return 16.0 * k + NOMINAL_BITS["awq"] * (1 - k)
-    return 5.0 + m if kind == "split" else NOMINAL_BITS[kind]
+    if kind == "split":
+        return 5.0 + m
+    if kind == "fp8" and m < 3:
+        return NOMINAL_BITS["fp8"] - (3 - m)
+    bits = int(spec_options(spec).get("bits", 4))
+    if kind in ("awq", "int4") and bits < 4:
+        return NOMINAL_BITS[kind] - (4 - bits)
+    return NOMINAL_BITS[kind]
 
 
 # N1 (rate-distortion residency): what is left of the GPU after the W12 workspace and the
@@ -104,6 +145,25 @@ def _row_blocks(rows: int, cols: int):
     step = max(1, RECONSTRUCTION_BLOCK_ELEMS * 16 // max(cols, 1))
     for a in range(0, rows, step):
         yield a, min(rows, a + step)
+
+
+def _mid16(w: torch.Tensor, nest: dict | None) -> torch.Tensor:
+    """Set a BF16 view's dropped mantissa bits to their midpoint (split drafters, mid=1)."""
+    if nest and nest.get("mid16"):
+        bits = w.view(torch.int16)
+        finite = (bits & 0x7F80) != 0x7F80
+        w = torch.where(finite, bits | nest["mid16"], bits).view(torch.bfloat16)
+    return w
+
+
+def _nest_fp8(q: torch.Tensor, nest: dict | None) -> torch.Tensor:
+    """An E4M3 byte with the dropped mantissa bits cleared or set to their midpoint; never
+    the E4M3FN NaN pattern (S.1111.111): that would round to the largest finite value."""
+    if not nest or "keep" not in nest:
+        return q
+    out = (q & nest["keep"]) | nest["mid"]
+    nan = (out & 0x7F) == 0x7F
+    return torch.where(nan, out & 0xFE, out)
 
 
 class PackedLinear(torch.nn.Module):
@@ -271,10 +331,11 @@ class PackedLinear(torch.nn.Module):
                 if hi > lo:
                     w.view(-1).index_copy_(0, self.esc_idx[lo:hi] - a * self.in_features,
                                            self.esc_val[lo:hi])
-            return w
+            return _mid16(w, getattr(self, "nest", None))
         if self.kind == "fp8":
             B, inn, r = FP8_BLOCK, self.in_features, b - a
-            q = self.q[a:b].view(torch.float8_e4m3fn).to(torch.float32)
+            q = _nest_fp8(self.q[a:b], getattr(self, "nest", None))
+            q = q.view(torch.float8_e4m3fn).to(torch.float32)
             sc = self.fp8_scale[a // B:-(-b // B)]
             if r % B == 0 and inn % B == 0 and a % B == 0:     # broadcast, no full-size copy
                 return (q.view(r // B, B, inn // B, B) * sc[:, None, :, None]).view(r, inn)                     .to(torch.bfloat16)
@@ -283,6 +344,9 @@ class PackedLinear(torch.nn.Module):
         if self.kind in ("int4", "awq"):
             G, r = getattr(self, "int4_group", INT4_GROUP), b - a
             q = torch.stack([self.q[a:b] & 0xF, self.q[a:b] >> 4], dim=2).view(r, -1, G)
+            nest = getattr(self, "nest", None)
+            if nest:
+                q = (q & nest["keep"]) | nest["mid"]
             z = self.int4_zero[a:b].to(torch.float16)[..., None]
             return ((q.to(torch.float16) - z) * self.int4_scale[a:b][..., None])                 .view(r, -1).to(torch.bfloat16)
         if self.kind == "nf4":
@@ -315,6 +379,13 @@ class PackedLinear(torch.nn.Module):
             from afterimage.runtime.w12_kernels import awq_fusable, awq_linear, fast_draft_available
             if fast_draft_available(x.device) and awq_fusable(self):
                 return awq_linear(x, self)   # the 4-bit matmul without a BF16 weight copy
+        if (self.kind == "fp8" and cached is None and x.is_cuda and getattr(self, "nest", None)
+                and not getattr(self, "collect", False)):
+            # a nested FP8 drafter: masked E4M3 bytes read in the matmul (the full-precision
+            # FP8 target keeps the reference dequantize-then-matmul arithmetic below)
+            from afterimage.runtime.w12_kernels import fast_draft_available, fp8_block_linear
+            if fast_draft_available(x.device):
+                return fp8_block_linear(x, self)
         unscaled = self.kind == "split" and self.m <= 3 and getattr(self, "out_scale", False)
         weight = self.weight_unscaled if unscaled else self.weight_bf16
         if cached is not None:
@@ -338,7 +409,7 @@ class PackedLinear(torch.nn.Module):
             if hi > lo:
                 w.view(-1).index_copy_(0, self.esc_idx[lo:hi] - a * self.in_features,
                                        self.esc_val_unscaled[lo:hi])
-        return w
+        return _mid16(w, getattr(self, "nest", None))
 
     def cache(self) -> int:
         """Keep this layer's dequantized weight (what forward would rebuild every call),
@@ -696,6 +767,11 @@ def load_compact(spec: str, device: str = "cuda", log=print) -> torch.nn.Module:
                                                                       W12_WORKSPACE_GB)), log=log)
         if device != "cpu" and torch.cuda.is_available():
             torch.cuda.empty_cache()
+    nest = nesting(spec)
+    if nest:
+        for mod in model.modules():
+            if isinstance(mod, PackedLinear) and not hasattr(mod, "dense"):
+                mod.nest = nest
     cache_dequantized(model, opts.get("cache_gb"), log)
     escapes = sum(int(mod.esc_idx.numel()) for mod in model.modules()
                   if isinstance(mod, PackedLinear) and hasattr(mod, "esc_idx"))

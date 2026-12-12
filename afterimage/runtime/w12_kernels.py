@@ -170,7 +170,7 @@ def draft_linear(x: torch.Tensor, op: DraftOperand, bias: torch.Tensor | None = 
 if triton is not None:
     @triton.jit(do_not_specialize=["M"])
     def _w4a16_kernel(x_ptr, q_ptr, z_ptr, s_ptr, y_ptr, M, N, K,
-                      stride_xm, stride_qn, stride_zn, stride_sn, stride_ym,
+                      stride_xm, stride_qn, stride_zn, stride_sn, stride_ym, KEEP, MID,
                       G: tl.constexpr, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr,
                       BLOCK_K: tl.constexpr):
         pid_n = tl.program_id(0)
@@ -187,8 +187,8 @@ if triton is not None:
                          mask=mask_n[:, None], other=0)
             z = tl.load(z_ptr + offs_n * stride_zn + g, mask=mask_n, other=0).to(tl.float32)
             sc = tl.load(s_ptr + offs_n * stride_sn + g, mask=mask_n, other=0.0).to(tl.float32)
-            lo = ((pk & 0xF).to(tl.float32) - z[:, None]) * sc[:, None]
-            hi = ((pk >> 4).to(tl.float32) - z[:, None]) * sc[:, None]
+            lo = ((((pk & 0xF) & KEEP) | MID).to(tl.float32) - z[:, None]) * sc[:, None]
+            hi = ((((pk >> 4) & KEEP) | MID).to(tl.float32) - z[:, None]) * sc[:, None]
             xe = tl.load(x_ptr + offs_m[:, None] * stride_xm + (k0 + 2 * offs_h)[None, :],
                          mask=mask_m[:, None], other=0.0)
             xo = tl.load(x_ptr + offs_m[:, None] * stride_xm + (k0 + 2 * offs_h + 1)[None, :],
@@ -220,10 +220,12 @@ def awq_linear(x: torch.Tensor, lin) -> torch.Tensor:
     else:
         bm = 16 if m <= 16 else 32 if m <= 32 else 64
         out = torch.empty((m, rows), dtype=torch.bfloat16, device=x2.device)
+        nest = getattr(lin, "nest", None)          # a nested drafter: the top bits of a code
+        keep, mid = (nest["keep"], nest["mid"]) if nest else (0xF, 0)
         grid = (triton.cdiv(rows, 32), triton.cdiv(m, bm))
         _w4a16_kernel[grid](x2, lin.q, lin.int4_zero, lin.int4_scale, out, m, rows, cols,
                             x2.stride(0), lin.q.stride(0), lin.int4_zero.stride(0),
-                            lin.int4_scale.stride(0), out.stride(0),
+                            lin.int4_scale.stride(0), out.stride(0), keep, mid,
                             G=lin.int4_group, BLOCK_M=bm, BLOCK_N=32, BLOCK_K=128,
                             num_warps=4, num_stages=3)
     if lin.bias is not None:
@@ -353,3 +355,58 @@ def decode_exact(pl: W12Planes, refinement: torch.Tensor) -> torch.Tensor:
                                  BLOCK_R=16, BLOCK_C=256, num_warps=4)
     out.view(-1)[pl.esc_idx] = pl.esc_val
     return out.view(torch.bfloat16)
+
+
+# -- block-scaled FP8 (E4M3, one scale per 128x128 block), optionally nested ---------------
+if triton is not None:
+    @triton.jit(do_not_specialize=["M"])
+    def _fp8blk_kernel(x_ptr, q_ptr, s_ptr, y_ptr, M, N, K, stride_xm, stride_qn, stride_sn,
+                       stride_ym, KEEP, MID, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr,
+                       BLOCK_K: tl.constexpr, SB: tl.constexpr):
+        pid_n = tl.program_id(0)
+        pid_m = tl.program_id(1)
+        offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+        offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+        offs_k = tl.arange(0, BLOCK_K)
+        mask_m = offs_m < M
+        mask_n = offs_n < N
+        acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+        for k0 in range(0, K, BLOCK_K):
+            kk = k0 + offs_k
+            mask_k = kk < K
+            x = tl.load(x_ptr + offs_m[:, None] * stride_xm + kk[None, :],
+                        mask=mask_m[:, None] & mask_k[None, :], other=0.0)
+            q = tl.load(q_ptr + offs_n[:, None] * stride_qn + kk[None, :],
+                        mask=mask_n[:, None] & mask_k[None, :], other=0).to(tl.int32)
+            q = (q & KEEP) | MID
+            q = tl.where((q & 0x7F) == 0x7F, q & 0xFE, q)          # never the E4M3FN NaN
+            w = q.to(tl.uint8).to(tl.float8e4nv, bitcast=True).to(tl.bfloat16)
+            part = tl.dot(x, tl.trans(w))
+            sc = tl.load(s_ptr + (offs_n // SB) * stride_sn + k0 // SB, mask=mask_n, other=0.0)
+            acc += part * sc[None, :]
+        tl.store(y_ptr + offs_m[:, None] * stride_ym + offs_n[None, :], acc.to(tl.bfloat16),
+                 mask=mask_m[:, None] & mask_n[None, :])
+
+
+def fp8_block_linear(x: torch.Tensor, lin) -> torch.Tensor:
+    """``F.linear(x, W)`` for a block-scaled E4M3 PackedLinear (speclab/compact.py, kind
+    fp8), reading the bytes directly; a nested drafter's dropped mantissa bits are masked
+    (or set to their midpoint) in registers. FP32 sums per 128-column block, scaled."""
+    rows, cols = lin.out_features, lin.in_features
+    lead = x.shape[:-1]
+    x2 = x.reshape(-1, cols)
+    if x2.dtype != torch.bfloat16 or x2.stride(-1) != 1:
+        x2 = x2.to(torch.bfloat16).contiguous()
+    m = x2.shape[0]
+    out = torch.empty((m, rows), dtype=torch.bfloat16, device=x2.device)
+    if m:
+        nest = getattr(lin, "nest", None) or {"keep": 0xFF, "mid": 0}
+        bm = 16 if m <= 16 else 32 if m <= 32 else 64
+        grid = (triton.cdiv(rows, 64), triton.cdiv(m, bm))
+        _fp8blk_kernel[grid](x2, lin.q, lin.fp8_scale, out, m, rows, cols, x2.stride(0),
+                             lin.q.stride(0), lin.fp8_scale.stride(0), out.stride(0),
+                             nest["keep"], nest["mid"], BLOCK_M=bm, BLOCK_N=64, BLOCK_K=128,
+                             SB=128, num_warps=4, num_stages=3)
+    if lin.bias is not None:
+        out = out + lin.bias
+    return out.reshape(*lead, rows)

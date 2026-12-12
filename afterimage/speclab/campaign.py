@@ -41,6 +41,23 @@ from .registry import (FUNNEL_EMULATE, LADDER, classify, confirm_methods, core_b
 QWEN_DRAFTS = ["Qwen/Qwen3-0.6B", "Qwen/Qwen3-1.7B"]
 LLAMA_DRAFTS = ["meta-llama/Llama-3.2-1B-Instruct", "meta-llama/Llama-3.2-3B-Instruct"]
 
+def _precision_cells(size: int, heldout: str) -> list[dict]:
+    q = "Qwen/Qwen3-%dB" % size
+    bf16 = "results/speclab/%s/heldout/cells/heldout/T0/corpus.json" % heldout
+    fp8, awq = "compact:%s,kind=fp8" % q, "compact:%s-AWQ,kind=awq" % q
+    rows = [("bf16-hi3t", q, "compact:%s,kind=split,m=3" % q),
+            ("bf16-hi3mid", q, "compact:%s,kind=split,m=3,mid=1" % q),
+            ("fp8-m1mid", fp8, fp8 + ",m=1,mid=1"),
+            ("fp8-m0mid", fp8, fp8 + ",m=0,mid=1"),
+            ("fp8-d1.7", fp8, "Qwen/Qwen3-1.7B"),
+            ("awq-b3mid", awq, awq + ",bits=3,mid=1"),
+            ("awq-b2mid", awq, awq + ",bits=2,mid=1"),
+            ("awq-d1.7", awq, "Qwen/Qwen3-1.7B")]
+    return [dict({"id": "p%d-%s" % (size, cid), "target": target, "drafts": [draft],
+                  "ngram": False}, **({"corpus_from": bf16} if target == q else {}))
+            for cid, target, draft in rows]
+
+
 PLANS: dict[str, dict] = {
     # tiny random models, no downloads: exercises every stage in about a minute
     "smoke": {"prompts": "synthetic:6", "max_new": 32, "temperatures": [0.0, 1.0],
@@ -181,6 +198,15 @@ PLANS: dict[str, dict] = {
                    "cells": [{"id": "heldout", "target": "Qwen/Qwen3-8B",
                               "drafts": ["Qwen/Qwen3-0.6B"], "ngram": False, "methods": "core",
                               "role": "heldout"}]},
+    # precision study (PLAN.md, 2026-12-12): the target's own high bits as the drafter for a
+    # 16-bit (BF16), 8-bit (block-scaled E4M3, the Qwen3-*-FP8 recipe) and 4-bit (official
+    # AWQ) target, against a separate Qwen3-1.7B drafter, on the 12 held-out prompts
+    "precision": {"prompts": "specbench:10-12", "max_new": 512, "temperatures": [0.0],
+                  "emulate_cases": 0, "calib_frac": 0.0, "methods": "decisive-core",
+                  "allow_offload": True, "verdicts": False, "replay_only": True,
+                  "cells": [c for size, heldout in ((8, "gen8b-20261209"),
+                                                    (14, "decisive-20261207"))
+                            for c in _precision_cells(size, heldout)]},
     # bit-split memory floor (PLAN.md, 2026-12-06): fewer mantissa bits in the resident
     # planes, same 8B text and baselines as 0e. 0 bits = sign and exponent only.
     "poc-bits": {"prompts": "specbench:30-34", "max_new": 96, "temperatures": [0.0],
@@ -377,10 +403,11 @@ def load_lm(name: str, topk: int, device: str = "auto", offload: bool = False):
     if name.startswith("compact:"):
         import torch
 
-        from .compact import display_name, load_compact
+        from .compact import display_name, load_compact, parse_spec
         dev = ("cuda" if torch.cuda.is_available() else "cpu") if device == "auto" else device
         lm = CausalLM(load_compact(name, dev), name=display_name(name), topk=topk)
         lm.compact_info = lm.model.compact_info
+        lm.tokenizer_name = parse_spec(name)[0]
         return lm
     if name.startswith("hibits:"):
         from .hibits import apply_high_view_, display_name, parse_spec
@@ -620,6 +647,10 @@ class Campaign:
         if f0 is not None:
             self.foreign_base = f0 if self.foreign_base is None else min(self.foreign_base, f0)
         corpus_path = d / "corpus.json"
+        if not corpus_path.exists() and cell.get("corpus_from"):
+            # the same target, prompts and length were recorded elsewhere: reuse them
+            shutil.copyfile(cell["corpus_from"], corpus_path)
+            self.log("corpus %s: reused %s" % (cell["id"], cell["corpus_from"]))
         offload = feas_row["corpus"] == "offload"
         wanted = [(corpus_path, self.plan["prompts"])]
         train_spec = self.plan.get("train_prompts")
@@ -658,7 +689,8 @@ class Campaign:
         train_cases = []
         if len(wanted) > 1:
             _, train_cases = load_corpus(wanted[1][0])
-        emulate_ok = feas_row["emulate"] == "ok" and not offload
+        emulate_ok = (feas_row["emulate"] == "ok" and not offload
+                      and not self.plan.get("replay_only"))
         drafts = [load_lm(x, topk=32) for x in cell["drafts"]]
         target = load_lm(cell["target"], topk=4) if emulate_ok else None
         from .guard import conditions, ready_for_timing, spill_flags
@@ -830,7 +862,7 @@ class Campaign:
             return {"schema": "speclab-corpus-2", "target_model": target.name,
                     "temperature": temp, "corpus": cases}
         from transformers import AutoTokenizer
-        tok = AutoTokenizer.from_pretrained(target.name)
+        tok = AutoTokenizer.from_pretrained(getattr(target, "tokenizer_name", target.name))
         data = collect(target, tok, load_prompts(spec), self.plan["max_new"],
                        log=lambda m: self.log("  " + m), temperature=temp,
                        checkpoint=self._checkpoint)
