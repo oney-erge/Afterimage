@@ -39,37 +39,41 @@ class TokenIdentityResult:
     first_divergence_positions: list[int]
 
     @property
-    def token_rate(self) -> float:
-        return self.n_tokens_identical / self.n_tokens_compared if self.n_tokens_compared else 1.0
+    def token_rate(self) -> float | None:
+        return self.n_tokens_identical / self.n_tokens_compared if self.n_tokens_compared else None
 
     @property
-    def prompt_rate(self) -> float:
-        return self.n_prompts_fully_identical / self.n_prompts if self.n_prompts else 1.0
+    def prompt_rate(self) -> float | None:
+        return (
+            self.n_prompts_fully_identical / self.n_prompts if self.n_tokens_compared else None
+        )
 
     @property
     def is_lossless(self) -> bool:
         """Exact equality. Deliberately not a tolerance: a method claiming
         losslessness either reproduces every token or it does not."""
-        return self.n_tokens_identical == self.n_tokens_compared
+        return self.n_tokens_compared > 0 and self.n_tokens_identical == self.n_tokens_compared
 
 
 def token_identity_rate(reference_sequences: list[list[int]],
                          candidate_sequences: list[list[int]]) -> TokenIdentityResult:
     """Compares greedy-decoded token id sequences position by position.
 
-    Sequences may differ in length (one side may stop early); comparison
-    stops at the shorter length and the surplus counts as divergence, since
-    a method that truncates output early is not reproducing the reference.
+    Surplus tokens count as divergence when one side stops early.
+    A pair with no tokens on either side supplies no evidence.
     """
     assert len(reference_sequences) == len(candidate_sequences), (
         f"{len(reference_sequences)} reference vs {len(candidate_sequences)} candidate sequences"
     )
 
-    total = identical = fully = 0
+    total = identical = fully = prompts = 0
     first_div: list[int] = []
 
     for ref, cand in zip(reference_sequences, candidate_sequences):
         n = max(len(ref), len(cand))
+        if not n:
+            continue
+        prompts += 1
         total += n
         diverged_at = -1
         for i in range(n):
@@ -85,7 +89,7 @@ def token_identity_rate(reference_sequences: list[list[int]],
             first_div.append(diverged_at)
 
     return TokenIdentityResult(
-        n_prompts=len(reference_sequences),
+        n_prompts=prompts,
         n_tokens_compared=total,
         n_tokens_identical=identical,
         n_prompts_fully_identical=fully,
@@ -119,7 +123,9 @@ def perplexity_from_logits(logits: torch.Tensor, target_ids: torch.Tensor,
         mask = torch.ones_like(token_lp)
 
     total_lp = (token_lp * mask).sum()
-    n_tokens = mask.sum().clamp_min(1.0)
+    n_tokens = mask.sum()
+    if n_tokens.item() == 0:
+        raise ValueError("perplexity requires at least one unmasked target token")
     return float(torch.exp(-total_lp / n_tokens).item())
 
 
