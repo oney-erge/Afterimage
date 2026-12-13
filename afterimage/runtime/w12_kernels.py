@@ -172,7 +172,7 @@ if triton is not None:
     def _w4a16_kernel(x_ptr, q_ptr, z_ptr, s_ptr, y_ptr, M, N, K,
                       stride_xm, stride_qn, stride_zn, stride_sn, stride_ym,
                       KEEP: tl.constexpr, MID: tl.constexpr, G: tl.constexpr, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr,
-                      BLOCK_K: tl.constexpr):
+                      BLOCK_K: tl.constexpr, OFF: tl.constexpr = 0.0):
         pid_n = tl.program_id(0)
         pid_m = tl.program_id(1)
         offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
@@ -186,6 +186,8 @@ if triton is not None:
             pk = tl.load(q_ptr + offs_n[:, None] * stride_qn + (k0 // 2 + offs_h)[None, :],
                          mask=mask_n[:, None], other=0)
             z = tl.load(z_ptr + offs_n * stride_zn + g, mask=mask_n, other=0).to(tl.float32)
+            if OFF != 0.0:      # a nested drafter's midpoint code value (compile-time branch)
+                z = z - OFF
             sc = tl.load(s_ptr + offs_n * stride_sn + g, mask=mask_n, other=0.0).to(tl.float32)
             lo = ((((pk & 0xF) & KEEP) | MID).to(tl.float32) - z[:, None]) * sc[:, None]
             hi = ((((pk >> 4) & KEEP) | MID).to(tl.float32) - z[:, None]) * sc[:, None]
@@ -224,11 +226,12 @@ def awq_linear(x: torch.Tensor, lin) -> torch.Tensor:
         # compile-time masks: the default (every bit, no midpoint) compiles to the same
         # kernel as before nesting existed; each nested drafter is its own specialisation
         keep, mid = (int(nest["keep"]), int(nest["mid"])) if nest else (0xF, 0)
+        off = float(nest.get("off", 0.0)) if nest else 0.0
         grid = (triton.cdiv(rows, 32), triton.cdiv(m, bm))
         _w4a16_kernel[grid](x2, lin.q, lin.int4_zero, lin.int4_scale, out, m, rows, cols,
                             x2.stride(0), lin.q.stride(0), lin.int4_zero.stride(0),
                             lin.int4_scale.stride(0), out.stride(0), KEEP=keep, MID=mid,
-                            G=lin.int4_group, BLOCK_M=bm, BLOCK_N=32, BLOCK_K=128,
+                            OFF=off, G=lin.int4_group, BLOCK_M=bm, BLOCK_N=32, BLOCK_K=128,
                             num_warps=4, num_stages=3)
     if lin.bias is not None:
         out = out + lin.bias

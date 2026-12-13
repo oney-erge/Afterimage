@@ -16,14 +16,33 @@ def test_nesting_masks():
     assert nesting("compact:Q/X,kind=fp8,m=1") == {"keep": 0xFC, "mid": 0}
     assert nesting("compact:Q/X,kind=fp8,m=1,mid=1") == {"keep": 0xFC, "mid": 0x02}
     assert nesting("compact:Q/X,kind=fp8,m=0,mid=1") == {"keep": 0xF8, "mid": 0x04}
-    assert nesting("compact:Q/X-AWQ,kind=awq,bits=3,mid=1") == {"keep": 0xE, "mid": 0x1}
-    assert nesting("compact:Q/X-AWQ,kind=awq,bits=2") == {"keep": 0xC, "mid": 0}
+    assert nesting("compact:Q/X-AWQ,kind=awq,bits=3,mid=1") == {"keep": 0xE, "mid": 0, "off": 0.5}
+    assert nesting("compact:Q/X-AWQ,kind=awq,bits=2,mid=1") == {"keep": 0xC, "mid": 0, "off": 1.5}
+    assert nesting("compact:Q/X-AWQ,kind=awq,bits=2") == {"keep": 0xC, "mid": 0, "off": 0.0}
     assert nesting("compact:Q/X,kind=split,m=3,mid=1") == {"mid16": 0x8}
     assert compact.display_name("compact:Qwen/Qwen3-8B,kind=fp8,m=1,mid=1") == "Qwen/Qwen3-8B-fp8m1mid"
     assert compact.display_name("compact:Qwen/Qwen3-8B-AWQ,kind=awq,bits=3,mid=1") == "Qwen/Qwen3-8B-awq3mid"
     assert compact.nominal_bits("compact:Q/X,kind=fp8,m=1") == pytest.approx(6.0, abs=0.01)
     with pytest.raises(ValueError):
         compact.parse_spec("compact:Q/X,kind=fp8,m=4")
+
+
+@pytest.mark.parametrize("bits", [3, 2])
+def test_nested_awq_midpoint_is_unbiased(bits):
+    """An AWQ code is unsigned: setting a dropped bit would move every weight of a group
+    up by half a dropped step (a shared offset, not noise); the added midpoint does not."""
+    out_f, in_f, group = 4, 256, 128
+    lin = PackedLinear(in_f, out_f, "awq")
+    codes = torch.arange(16, dtype=torch.uint8).repeat(out_f * in_f // 16).view(out_f, in_f)
+    lin.register_buffer("q", codes[:, 0::2] | (codes[:, 1::2] << 4))
+    lin.register_buffer("int4_zero", torch.full((out_f, in_f // group), 8, dtype=torch.uint8))
+    lin.register_buffer("int4_scale", torch.ones(out_f, in_f // group, dtype=torch.float16))
+    lin.int4_group, lin.loaded = group, True
+    full = lin.weight_bf16().float()
+    lin.nest = nesting("compact:Q/X-AWQ,kind=awq,bits=%d,mid=1" % bits)
+    err = lin.weight_bf16().float() - full
+    assert err.mean().abs().item() == 0.0
+    assert err.abs().max().item() <= ((1 << (4 - bits)) - 1) / 2
 
 
 def test_nested_fp8_codes_never_nan_and_keep_the_top_bits():

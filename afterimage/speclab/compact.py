@@ -26,7 +26,9 @@ Nested drafters (the precision study): a lower-precision target's own high bits,
 ``split`` is for BF16. ``kind=fp8,m=M`` keeps sign, exponent and the top M of the three
 E4M3 mantissa bits of the FP8 target ``kind=fp8``; ``kind=awq,bits=B`` keeps the top B of
 each 4-bit AWQ code. ``mid=1`` sets the dropped bits to their midpoint instead of zero
-(for ``split`` too).
+(for ``split`` too). An AWQ code is an unsigned offset from its group's zero point, so a
+nested AWQ drafter adds the exact midpoint of the dropped codes (0.5 for B=3, 1.5 for B=2):
+setting a dropped bit instead would shift every weight of a group the same way.
 """
 from __future__ import annotations
 
@@ -75,8 +77,9 @@ def parse_spec(spec: str) -> tuple[str, str, int]:
 
 def nesting(spec: str) -> dict | None:
     """How a nested drafter reads its target's codes: {"keep": AND mask, "mid": OR bits}
-    on the E4M3 byte (fp8) or the 4-bit code (awq/int4), {"mid16": OR bits} on the BF16
-    pattern (split with mid=1). None for the full-precision format."""
+    on the E4M3 byte (fp8), {"keep": AND mask, "mid": 0, "off": added code value} on the
+    4-bit code (awq/int4), {"mid16": OR bits} on the BF16 pattern (split with mid=1).
+    None for the full-precision format."""
     _, kind, m = parse_spec(spec)
     opts = spec_options(spec)
     mid = opts.get("mid") == "1"
@@ -84,7 +87,10 @@ def nesting(spec: str) -> dict | None:
         return {"keep": 0xF8 | (((1 << m) - 1) << (3 - m)), "mid": (1 << (2 - m)) if mid else 0}
     if kind in ("awq", "int4") and int(opts.get("bits", 4)) < 4:
         b = int(opts["bits"])
-        return {"keep": (0xF << (4 - b)) & 0xF, "mid": (1 << (3 - b)) if mid else 0}
+        # sign-magnitude codes (fp8, split) take the midpoint bit symmetrically; an AWQ code
+        # is unsigned, so its midpoint is added as a value, which leaves the weights unbiased
+        return {"keep": (0xF << (4 - b)) & 0xF, "mid": 0,
+                "off": ((1 << (4 - b)) - 1) / 2 if mid else 0.0}
     if kind == "split" and mid and m < 7:
         return {"mid16": 1 << (6 - m)}
     return None
@@ -345,9 +351,10 @@ class PackedLinear(torch.nn.Module):
             G, r = getattr(self, "int4_group", INT4_GROUP), b - a
             q = torch.stack([self.q[a:b] & 0xF, self.q[a:b] >> 4], dim=2).view(r, -1, G)
             nest = getattr(self, "nest", None)
+            z = self.int4_zero[a:b].to(torch.float16)[..., None]
             if nest:
                 q = (q & nest["keep"]) | nest["mid"]
-            z = self.int4_zero[a:b].to(torch.float16)[..., None]
+                z = z - nest.get("off", 0.0)     # (code + off) - zero, exact in fp16
             return ((q.to(torch.float16) - z) * self.int4_scale[a:b][..., None])                 .view(r, -1).to(torch.bfloat16)
         if self.kind == "nf4":
             r = b - a
