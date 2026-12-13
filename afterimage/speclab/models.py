@@ -121,6 +121,18 @@ class PrefilledContext:
     tree_prefix: int = -1
 
 
+def device_map(model) -> dict:
+    """Where a bounded reference's modules sit. transformers records ``hf_device_map`` only
+    when a model spans more than one device; a model that fits on one GPU has none."""
+    dmap = getattr(model, "hf_device_map", None)
+    if dmap:
+        return dict(dmap)
+    devices = {str(t.device) for t in [*model.parameters(), *model.buffers()]}
+    if len(devices) != 1:
+        raise ValueError("model spans %s without a device map" % sorted(devices))
+    return {"": devices.pop()}
+
+
 class CausalLM:
     """A resident HF causal LM with call counters and wall-clock accounting."""
 
@@ -150,8 +162,8 @@ class CausalLM:
         model = AutoModelForCausalLM.from_pretrained(
             name, dtype=torch.bfloat16, attn_implementation="sdpa", local_files_only=True,
             device_map="auto", max_memory={0: gpu_gib << 30, "cpu": 20 << 30})
-        devices = set(model.hf_device_map.values())
-        if "disk" in devices or next(model.parameters()).device.type != "cuda":
+        devices = {str(d) for d in device_map(model).values()}
+        if "disk" in devices or "meta" in devices or next(model.parameters()).device.type != "cuda":
             raise ValueError("bounded reference requires CUDA inputs and no disk-offloaded modules")
         return cls(model, name=name)
 

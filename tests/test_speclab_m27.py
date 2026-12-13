@@ -218,3 +218,16 @@ def test_confirmation_end_to_end_with_mocked_processes(tmp_path, monkeypatch, wi
     merged.write_text("broken\n")
     with pytest.raises(ValueError, match="changed"):
         m27.confirmation(8, cfg, selection, dest)
+
+
+def test_device_map_of_a_model_on_one_device():
+    """transformers records hf_device_map only for a model spread over several devices; an
+    8B reference that fits on the GPU has none, and the audit must still read its placement."""
+    import torch
+
+    from afterimage.speclab.models import device_map
+
+    model = torch.nn.Sequential(torch.nn.Linear(4, 4), torch.nn.LayerNorm(4))
+    assert device_map(model) == {"": "cpu"}
+    model.hf_device_map = {"0": 0, "1": "cpu"}
+    assert device_map(model) == {"0": 0, "1": "cpu"}

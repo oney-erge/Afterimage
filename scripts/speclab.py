@@ -91,7 +91,7 @@ def _methods(args, profile_names: list[str]) -> list[str]:
 def cmd_corpus(args) -> int:
     from transformers import AutoTokenizer
 
-    from afterimage.speclab.models import CausalLM
+    from afterimage.speclab.models import CausalLM, device_map
 
     tok = AutoTokenizer.from_pretrained(args.target)
     if args.reference_gpu_gib is not None:
@@ -107,7 +107,7 @@ def cmd_corpus(args) -> int:
     data["prompts"] = args.prompts
     if args.reference_gpu_gib is not None:
         data["reference_gpu_gib"] = args.reference_gpu_gib
-        data["reference_device_map"] = {k: str(v) for k, v in lm.model.hf_device_map.items()}
+        data["reference_device_map"] = {k: str(v) for k, v in device_map(lm.model).items()}
     out = pathlib.Path(args.out)
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps(data), encoding="utf-8")

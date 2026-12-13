@@ -18,7 +18,7 @@ from pathlib import Path
 import torch
 
 from .corpus import load_corpus
-from .models import CausalLM
+from .models import CausalLM, device_map
 
 
 @torch.inference_mode()
@@ -132,7 +132,7 @@ def main():
         if args.device != "cuda" or args.reference_gpu_gib not in (None, budget):
             raise ValueError("use the same reference device and memory limit as corpus generation")
         model = CausalLM.reference(meta["target_model"], budget)
-        mapping = {k: str(v) for k, v in model.model.hf_device_map.items()}
+        mapping = {k: str(v) for k, v in device_map(model.model).items()}
         if meta.get("reference_device_map", mapping) != mapping:
             raise ValueError("reference model placement changed")
     else:
