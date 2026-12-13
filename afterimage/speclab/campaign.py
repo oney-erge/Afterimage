@@ -786,6 +786,8 @@ class Campaign:
                                        core=self.plan["methods"] == "decisive-core")
         if cell.get("methods") == "core":
             methods = core_baselines(report_profiles)
+        if explicit_methods(self.plan):
+            methods = explicit_methods(self.plan)
         if self.plan.get("keep"):
             keep = set(self.plan["keep"])
             dropped = [m for m in methods if not is_prior_art(m) and m not in keep]
@@ -1055,6 +1057,13 @@ def _gate_line(name: str, res: dict) -> str:
         return ", ".join("%s rescue@8 %.2f" % (k, v.get("rescue_recall@8") or 0)
                          for k, v in pairs.items()) or res.get("verdict", "-")
     return res.get("verdict", "-")
+
+
+def explicit_methods(plan: dict) -> list[str] | None:
+    """A plan may list its methods (``"methods": [...]``) instead of naming a set, so a
+    study replays only what its report reads (the precision study's figure reads one tree)."""
+    methods = plan.get("methods")
+    return list(dict.fromkeys(methods)) if isinstance(methods, list) else None
 
 
 def estimate_hours(plan: dict, n_methods: int, skip: set | None = None) -> str:

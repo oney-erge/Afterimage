@@ -258,3 +258,12 @@ def test_reordered_decisive_plans_cover_every_cell_once_with_the_choosable_plann
     assert set(core) < set(full) and "chain:k=8" not in core and "specexec:k=64,b=8" not in core
     assert {"ar", "specexec:k=512,b=64", "specexec:k=1024,b=128"} <= set(core)
     assert any(m.startswith("cost-aware") for m in core)
+
+
+def test_a_plan_can_list_its_methods():
+    from afterimage.speclab.campaign import explicit_methods
+
+    assert explicit_methods({"methods": "decisive-core"}) is None
+    assert explicit_methods({}) is None
+    assert explicit_methods({"methods": ["ar", "specexec:k=512,b=64", "ar"]}) == [
+        "ar", "specexec:k=512,b=64"]
