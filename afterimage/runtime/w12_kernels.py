@@ -170,8 +170,8 @@ def draft_linear(x: torch.Tensor, op: DraftOperand, bias: torch.Tensor | None = 
 if triton is not None:
     @triton.jit(do_not_specialize=["M"])
     def _w4a16_kernel(x_ptr, q_ptr, z_ptr, s_ptr, y_ptr, M, N, K,
-                      stride_xm, stride_qn, stride_zn, stride_sn, stride_ym, KEEP, MID,
-                      G: tl.constexpr, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr,
+                      stride_xm, stride_qn, stride_zn, stride_sn, stride_ym,
+                      KEEP: tl.constexpr, MID: tl.constexpr, G: tl.constexpr, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr,
                       BLOCK_K: tl.constexpr):
         pid_n = tl.program_id(0)
         pid_m = tl.program_id(1)
@@ -221,11 +221,13 @@ def awq_linear(x: torch.Tensor, lin) -> torch.Tensor:
         bm = 16 if m <= 16 else 32 if m <= 32 else 64
         out = torch.empty((m, rows), dtype=torch.bfloat16, device=x2.device)
         nest = getattr(lin, "nest", None)          # a nested drafter: the top bits of a code
-        keep, mid = (nest["keep"], nest["mid"]) if nest else (0xF, 0)
+        # compile-time masks: the default (every bit, no midpoint) compiles to the same
+        # kernel as before nesting existed; each nested drafter is its own specialisation
+        keep, mid = (int(nest["keep"]), int(nest["mid"])) if nest else (0xF, 0)
         grid = (triton.cdiv(rows, 32), triton.cdiv(m, bm))
         _w4a16_kernel[grid](x2, lin.q, lin.int4_zero, lin.int4_scale, out, m, rows, cols,
                             x2.stride(0), lin.q.stride(0), lin.int4_zero.stride(0),
-                            lin.int4_scale.stride(0), out.stride(0), keep, mid,
+                            lin.int4_scale.stride(0), out.stride(0), KEEP=keep, MID=mid,
                             G=lin.int4_group, BLOCK_M=bm, BLOCK_N=32, BLOCK_K=128,
                             num_warps=4, num_stages=3)
     if lin.bias is not None:
@@ -361,7 +363,7 @@ def decode_exact(pl: W12Planes, refinement: torch.Tensor) -> torch.Tensor:
 if triton is not None:
     @triton.jit(do_not_specialize=["M"])
     def _fp8blk_kernel(x_ptr, q_ptr, s_ptr, y_ptr, M, N, K, stride_xm, stride_qn, stride_sn,
-                       stride_ym, KEEP, MID, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr,
+                       stride_ym, KEEP: tl.constexpr, MID: tl.constexpr, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr,
                        BLOCK_K: tl.constexpr, SB: tl.constexpr):
         pid_n = tl.program_id(0)
         pid_m = tl.program_id(1)
@@ -405,7 +407,7 @@ def fp8_block_linear(x: torch.Tensor, lin) -> torch.Tensor:
         grid = (triton.cdiv(rows, 64), triton.cdiv(m, bm))
         _fp8blk_kernel[grid](x2, lin.q, lin.fp8_scale, out, m, rows, cols, x2.stride(0),
                              lin.q.stride(0), lin.fp8_scale.stride(0), out.stride(0),
-                             nest["keep"], nest["mid"], BLOCK_M=bm, BLOCK_N=64, BLOCK_K=128,
+                             KEEP=nest["keep"], MID=nest["mid"], BLOCK_M=bm, BLOCK_N=64, BLOCK_K=128,
                              SB=128, num_warps=4, num_stages=3)
     if lin.bias is not None:
         out = out + lin.bias

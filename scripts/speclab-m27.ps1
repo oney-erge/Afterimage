@@ -36,10 +36,15 @@ $signature = '[DllImport("kernel32.dll")] public static extern uint SetThreadExe
 $power = Add-Type -MemberDefinition $signature -Name ResearchSession -Namespace M27 -PassThru
 try {
     [void]$power::SetThreadExecutionState(2147483649)
+    # Windows PowerShell 5.1 turns every stderr line of a native program into an error
+    # record, and 'Stop' makes the first one fatal (the GPU-safety notice is such a line).
+    # Log stderr as text and judge the run by its exit code alone.
+    $ErrorActionPreference = 'Continue'
     & wsl.exe -u root --cd $repo -- prlimit --nofile=1048576:1048576 env @envArgs $python scripts/speclab.py m27 @flags 2>&1 |
-        Tee-Object -FilePath $log -Append
+        ForEach-Object { "$_" } | Tee-Object -FilePath $log -Append
     $status = $LASTEXITCODE
 } finally {
+    $ErrorActionPreference = 'Stop'
     [void]$power::SetThreadExecutionState(2147483648)
 }
 exit $status
