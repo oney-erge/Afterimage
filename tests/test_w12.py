@@ -81,13 +81,13 @@ def test_layout_costs_about_twelve_bits_with_rare_escapes():
     assert pl.ae.dtype == torch.uint8 and pl.b.shape == (512, 512)
 
 
-@pytest.mark.parametrize("tie", [False, True])
-def test_converted_store_shares_draft_planes_and_restores_exact_logits(tmp_path, tie):
+@pytest.mark.parametrize("family,tie", [("qwen3", False), ("qwen3", True), ("llama", False)])
+def test_converted_store_shares_draft_planes_and_restores_exact_logits(tmp_path, family, tie):
     import collections
     import copy
     import json
 
-    from transformers import AutoModelForCausalLM, Qwen3Config
+    from transformers import AutoModelForCausalLM, LlamaConfig, Qwen3Config
 
     from afterimage.runtime.binstore import BinaryWeightWriter, blobref_to_dict, verify_store
     from afterimage.runtime.config import EngineConfig
@@ -100,9 +100,13 @@ def test_converted_store_shares_draft_planes_and_restores_exact_logits(tmp_path,
     from afterimage.speclab.models import CausalLM
     from afterimage.speclab.tree import DraftTree
 
-    cfg = Qwen3Config(vocab_size=97, hidden_size=32, intermediate_size=64, num_hidden_layers=2,
-                      num_attention_heads=4, num_key_value_heads=2, head_dim=8,
-                      tie_word_embeddings=tie)
+    shape = dict(vocab_size=97, hidden_size=32, intermediate_size=64, num_hidden_layers=2,
+                 num_attention_heads=4, num_key_value_heads=2, head_dim=8,
+                 tie_word_embeddings=tie)
+    cfg = (Qwen3Config(**shape) if family == "qwen3" else LlamaConfig(
+        **shape, rope_theta=500000.0, rope_scaling={
+            "rope_type": "llama3", "factor": 8.0, "low_freq_factor": 1.0,
+            "high_freq_factor": 4.0, "original_max_position_embeddings": 16}))
     torch.manual_seed(4)
     reference = AutoModelForCausalLM.from_config(cfg, dtype=torch.bfloat16).eval()
     checkpoint = tmp_path / "checkpoint"

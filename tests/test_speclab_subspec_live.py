@@ -38,8 +38,9 @@ def test_the_split_keeps_as_many_whole_layers_as_fit():
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+@pytest.mark.parametrize("family", ["qwen3", "llama"])
 def test_streamed_layers_are_substituted_whole_with_the_checkpoints_own_norms(tmp_path,
-                                                                              monkeypatch):
+                                                                              monkeypatch, family):
     from safetensors.torch import save_file
 
     from afterimage.runtime.config import EngineConfig
@@ -47,7 +48,7 @@ def test_streamed_layers_are_substituted_whole_with_the_checkpoints_own_norms(tm
     from afterimage.speclab.models import CausalLM
     gpu = _module("test_streaming_engine_gpu.py")
     compact_tests = _module("test_speclab_compact.py")
-    cfg, ref = gpu._build_tiny_model(tie=False, seed=5)
+    cfg, ref = gpu._build_tiny_model(tie=False, seed=5, family=family)
     store = gpu._make_store(tmp_path, monkeypatch, ref, cfg, "fake/subspec", "sub")
 
     # a made-up AWQ checkpoint (group 32) whose norms are rescaled, as AWQ's folded scales

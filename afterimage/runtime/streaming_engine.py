@@ -597,8 +597,8 @@ class StreamingLosslessModel:
         config_source = pathlib.Path(source_dir) if source_dir is not None else model_id
         hf_cfg = AutoConfig.from_pretrained(config_source, trust_remote_code=False)
         self.hf_cfg = hf_cfg
-        if self.uses_w12 and hf_cfg.model_type != "qwen3":
-            raise ValueError("W12 streaming is implemented for dense Qwen3 checkpoints")
+        if self.uses_w12 and hf_cfg.model_type not in ("qwen3", "llama"):
+            raise ValueError("W12 streaming is implemented for dense Qwen3 and Llama checkpoints")
         classification = classify_config(hf_cfg)
         auto_model = (
             AutoModelForImageTextToText

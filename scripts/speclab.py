@@ -1014,12 +1014,16 @@ def main(argv=None) -> int:
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
 
-    from afterimage.speclab import feedback_screen, m27
+    from afterimage.speclab import feedback_screen, m27, m27_llama
     p = sub.add_parser("m27", help="CPU staging for the M27 study, or explicitly start GPU measurements")
     p.add_argument("--campaign", type=pathlib.Path, default=CAMPAIGN)
     p.add_argument("--execute", action="store_true", help="run the GPU stages after CPU validation")
     p.add_argument("--m30", action="store_true", help="separate optional M30 study after M27 confirmation")
     p.set_defaults(fn=m27.run)
+    p = sub.add_parser("m27-llama", help="M27 on Llama 3.1 8B: CPU staging, or explicitly start GPU measurements")
+    p.add_argument("--campaign", type=pathlib.Path, default=CAMPAIGN)
+    p.add_argument("--execute", action="store_true", help="run the GPU stages after CPU validation")
+    p.set_defaults(fn=m27_llama.run)
     p = sub.add_parser("m05-screen", help="prepare the matched M05 screen on CPU, or start it explicitly")
     p.add_argument("--confirm", action="store_true",
                    help="run the reserved 120-prompt Qwen greedy test for the candidate selected by the screen")

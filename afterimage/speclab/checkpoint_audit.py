@@ -105,16 +105,22 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, default=Path.home() / "afterimage_campaign")
     parser.add_argument("--out", type=Path, default=Path("results/speclab/m27-confirmation"))
+    parser.add_argument("--model", help="audit this one model (with --store and --name) instead of both Qwen3 targets")
+    parser.add_argument("--store", help="its W12 store folder under --root")
+    parser.add_argument("--name", default="checkpoint.json", help="output file name for --model")
     args = parser.parse_args()
     args.out.mkdir(exist_ok=True, parents=True)
-    for size in (8, 14):
-        result = check_store(f"Qwen/Qwen3-{size}B", args.root / f"qwen-qwen3-{size}b/w12")
-        path = args.out / f"checkpoint-{size}b.json"
+    jobs = ([(args.model, args.store, args.name)] if args.model else
+            [(f"Qwen/Qwen3-{size}B", f"qwen-qwen3-{size}b/w12", f"checkpoint-{size}b.json")
+             for size in (8, 14)])
+    for model, folder, name in jobs:
+        result = check_store(model, args.root / folder)
+        path = args.out / name
         tmp = path.with_suffix(".tmp")
         tmp.write_text(json.dumps(result, indent=2) + "\n")
         tmp.replace(path)
         if result["mismatches"]:
-            raise ValueError(f"{size}B: stored weights differ from the checkpoint")
+            raise ValueError(f"{model}: stored weights differ from the checkpoint")
 
 
 if __name__ == "__main__":

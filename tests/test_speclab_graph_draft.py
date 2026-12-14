@@ -26,6 +26,20 @@ def tiny(seed=0, device="cpu", dtype=torch.float32, vocab=97):
     return CausalLM(model.eval(), name="tiny", topk=8)
 
 
+def tiny_llama(seed=0, device="cpu", dtype=torch.float32, vocab=97):
+    """Llama 3.1's layout: no query and key norms, and its RoPE frequency scaling."""
+    torch.manual_seed(seed)
+    config = transformers.LlamaConfig(
+        vocab_size=vocab, hidden_size=64, intermediate_size=128, num_hidden_layers=2,
+        num_attention_heads=4, num_key_value_heads=2, head_dim=16, rms_norm_eps=1e-5,
+        max_position_embeddings=1024, rope_theta=500000.0, tie_word_embeddings=False,
+        rope_scaling={"rope_type": "llama3", "factor": 8.0, "low_freq_factor": 1.0,
+                      "high_freq_factor": 4.0, "original_max_position_embeddings": 64})
+    model = transformers.LlamaForCausalLM(config).to(device=device, dtype=dtype)
+    model.config._attn_implementation = "sdpa"
+    return CausalLM(model.eval(), name="tiny-llama", topk=8)
+
+
 def _paths(rng, frontier, width, vocab=97):
     return [p + (t,) for p in frontier for t in rng.sample(range(vocab), width)]
 
@@ -62,6 +76,21 @@ def test_lean_drafter_matches_hugging_face_on_cpu():
     ref = tiny()
     lm = GraphCausalLM(ref, from_hf(ref.model), capacity=256, use_graphs=False)
     _compare(ref, lm, rel=1e-4, top_exact=True)
+
+
+def test_lean_llama_drafter_matches_hugging_face_on_cpu():
+    ref = tiny_llama()
+    lean = from_hf(ref.model)
+    assert all(ly.qn_w is None for ly in lean.layers)
+    _compare(ref, GraphCausalLM(ref, lean, capacity=256, use_graphs=False), rel=1e-4, top_exact=True)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+def test_graph_llama_drafter_matches_hugging_face_on_gpu():
+    ref = tiny_llama(device="cuda", dtype=torch.bfloat16)
+    lm = GraphCausalLM(ref, from_hf(ref.model), capacity=256)
+    _compare(ref, lm, rel=5e-2, top_exact=False)
+    assert lm._graphs, "graph replays were not used"
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")

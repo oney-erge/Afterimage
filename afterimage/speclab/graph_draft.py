@@ -40,8 +40,8 @@ PREFILL_CHUNK = 256
 class LayerSpec:
     in_w: torch.Tensor
     post_w: torch.Tensor
-    qn_w: torch.Tensor
-    kn_w: torch.Tensor
+    qn_w: torch.Tensor | None     # Qwen3's per-head query and key norms; None for Llama
+    kn_w: torch.Tensor | None
     q: Callable
     k: Callable
     v: Callable
@@ -61,7 +61,8 @@ def _rms(x: torch.Tensor, w: torch.Tensor, eps: float) -> torch.Tensor:
 
 
 class LeanQwen3:
-    """The Qwen3 decoder over explicit weights and matmuls, with a static KV cache."""
+    """The Qwen3 (or Llama) decoder over explicit weights and matmuls, with a static KV
+    cache. Llama has no query and key norms; its RoPE scaling is in ``rotary``."""
 
     def __init__(self, config, layers: list[LayerSpec], final_w, head: Callable,
                  embed: Callable, rotary, device, dtype=torch.bfloat16):
@@ -109,8 +110,11 @@ class LeanQwen3:
             mask_g = mask.expand(1, self.G, n, self.L).reshape(1, 1, self.G * n, self.L)
         for i, ly in enumerate(self.layers):
             x = _rms(h, ly.in_w, self.eps)
-            q = _rms(ly.q(x).view(1, n, self.H, self.D), ly.qn_w, self.eps).transpose(1, 2)
-            k = _rms(ly.k(x).view(1, n, self.KV, self.D), ly.kn_w, self.eps).transpose(1, 2)
+            q = ly.q(x).view(1, n, self.H, self.D)
+            k = ly.k(x).view(1, n, self.KV, self.D)
+            if ly.qn_w is not None:
+                q, k = _rms(q, ly.qn_w, self.eps), _rms(k, ly.kn_w, self.eps)
+            q, k = q.transpose(1, 2), k.transpose(1, 2)
             v = ly.v(x).view(1, n, self.KV, self.D).transpose(1, 2)
             q = q * cos + _rotate_half(q) * sin
             k = k * cos + _rotate_half(k) * sin
@@ -142,6 +146,14 @@ def _decoder(model):
     return model.model if hasattr(model, "model") and hasattr(model.model, "layers") else model
 
 
+def _qk_norms(attn, get):
+    """Qwen3's query and key norm weights through ``get(name, module)``; (None, None) for
+    a decoder without them (Llama)."""
+    if not hasattr(attn, "q_norm"):
+        return None, None
+    return get("self_attn.q_norm", attn.q_norm), get("self_attn.k_norm", attn.k_norm)
+
+
 def _real(t: torch.Tensor, what: str) -> torch.Tensor:
     if t is None or t.device.type == "meta":
         raise RuntimeError("graph drafter: %s is not resident" % what)
@@ -155,10 +167,11 @@ def from_hf(model) -> LeanQwen3:
     layers = []
     for i, L in enumerate(dec.layers):
         a, m = L.self_attn, L.mlp
+        qn, kn = _qk_norms(a, lambda name, mod: _real(mod.weight, name))
         layers.append(LayerSpec(
             in_w=_real(L.input_layernorm.weight, "layer %d norm" % i),
             post_w=_real(L.post_attention_layernorm.weight, "layer %d norm" % i),
-            qn_w=_real(a.q_norm.weight, "q_norm"), kn_w=_real(a.k_norm.weight, "k_norm"),
+            qn_w=qn, kn_w=kn,
             q=a.q_proj, k=a.k_proj, v=a.v_proj, o=a.o_proj,
             gate=m.gate_proj, up=m.up_proj, down=m.down_proj))
     p = dec.embed_tokens.weight
@@ -184,11 +197,11 @@ def from_w12_engine(engine) -> LeanQwen3:
     layers = []
     for i, L in enumerate(dec.layers):
         key = lambda name, i=i: engine.adapter.layer_key(i, name + ".weight")
+        qn, kn = _qk_norms(L.self_attn, lambda name, mod: _real(mod.weight, name))
         layers.append(LayerSpec(
             in_w=_real(L.input_layernorm.weight, "layer %d norm" % i),
             post_w=_real(L.post_attention_layernorm.weight, "layer %d norm" % i),
-            qn_w=_real(L.self_attn.q_norm.weight, "q_norm"),
-            kn_w=_real(L.self_attn.k_norm.weight, "k_norm"),
+            qn_w=qn, kn_w=kn,
             q=lin(key("self_attn.q_proj")), k=lin(key("self_attn.k_proj")),
             v=lin(key("self_attn.v_proj")), o=lin(key("self_attn.o_proj")),
             gate=lin(key("mlp.gate_proj")), up=lin(key("mlp.up_proj")),
@@ -224,10 +237,11 @@ def from_subspec_engine(engine) -> LeanQwen3:
     layers = []
     for i, L in enumerate(dec.layers):
         a, m = L.self_attn, L.mlp
+        qn, kn = _qk_norms(a, lambda name, mod, i=i: norm(i, name, mod))
         layers.append(LayerSpec(
             in_w=norm(i, "input_layernorm", L.input_layernorm),
             post_w=norm(i, "post_attention_layernorm", L.post_attention_layernorm),
-            qn_w=norm(i, "self_attn.q_norm", a.q_norm), kn_w=norm(i, "self_attn.k_norm", a.k_norm),
+            qn_w=qn, kn_w=kn,
             q=lin(i, "self_attn.q_proj", a.q_proj), k=lin(i, "self_attn.k_proj", a.k_proj),
             v=lin(i, "self_attn.v_proj", a.v_proj), o=lin(i, "self_attn.o_proj", a.o_proj),
             gate=lin(i, "mlp.gate_proj", m.gate_proj), up=lin(i, "mlp.up_proj", m.up_proj),
