@@ -22,6 +22,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import time
 
 from . import corpus
 from .feedback_screen import digest, freeze
@@ -106,6 +107,11 @@ def prepare(campaign):
             "run the CPU checkpoint audit again before timing")
     rows = rows_for(tokenizer, confirm)
     pilot_rows = rows_for(tokenizer, pilot)
+    # Llama 3.2's chat template writes today's date into the system header; 3.1's uses a fixed
+    # date. Inputs that change from day to day would break the frozen inputs and references.
+    text = tokenizer.decode(rows[0]["tokens"])
+    require(time.strftime("%d %b %Y") not in text and time.strftime("%Y-%m-%d") not in text,
+            "the chat template inserts today's date")
     require(len({tuple(r["tokens"]) for r in rows + pilot_rows}) == 60, "duplicate tokenized prompts")
     context = max(len(r["tokens"]) for r in rows + pilot_rows) + LIMIT + 1024
     OUT.mkdir(parents=True, exist_ok=True)
