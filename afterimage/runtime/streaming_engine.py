@@ -2268,7 +2268,11 @@ class StreamingLosslessModel:
             raise RuntimeError(
                 "spec_target_cache requires DynamicCache.crop(); disable it "
                 "for this Transformers/model version")
-        crop(maximum_length)
+        # A count to remove (negative) is accepted by every Transformers
+        # release; newer releases reject an absolute length.
+        extra = self._kv_cache_length() - maximum_length
+        if extra > 0:
+            crop(-extra)
         actual = self._kv_cache_length()
         if actual != maximum_length:
             raise RuntimeError(

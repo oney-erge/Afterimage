@@ -106,6 +106,17 @@ def tree_attention_mask(parents: list[int], prefix_len: int, cache_len: int,
     return mask[None, None]
 
 
+def crop_cache(cache, length: int) -> None:
+    """Cut a KV cache back to its first ``length`` positions.
+
+    The cut is passed as a count to remove (a negative number), which every
+    Transformers release accepts; newer releases reject an absolute length.
+    """
+    extra = cache.get_seq_length() - length
+    if extra > 0:
+        cache.crop(-extra)
+
+
 @dataclasses.dataclass
 class PrefilledContext:
     """KV cache and per-position top-k over one ``prompt + reference`` sequence."""
@@ -235,7 +246,7 @@ class CausalLM:
             out = self.model(input_ids=x, attention_mask=mask, position_ids=pos,
                              past_key_values=ctx.cache, use_cache=True)
         finally:
-            ctx.cache.crop(ctx.length)
+            crop_cache(ctx.cache, ctx.length)
         logits = out.logits[0]
         self._sync()
         self.calls += 1
@@ -265,7 +276,7 @@ class CausalLM:
                              past_key_values=ctx.cache, use_cache=True,
                              output_hidden_states=True)
         finally:
-            ctx.cache.crop(ctx.length)
+            crop_cache(ctx.cache, ctx.length)
         h = out.hidden_states[layer][0]
         lens = self.model.get_output_embeddings()(self.model.model.norm(h))
         self._sync()
@@ -340,7 +351,7 @@ class CausalLM:
         """Drop the current tree's KV: the cache holds the committed text again, in
         freshly allocated tensors (a cropped view would keep the tree's memory alive)."""
         if ctx.tree_slots and ctx.cache is not None:
-            ctx.cache.crop(ctx.length)
+            crop_cache(ctx.cache, ctx.length)
             for layer in getattr(ctx.cache, "layers", ()):
                 if getattr(layer, "keys", None) is not None and layer.keys.numel():
                     layer.keys = layer.keys.clone()
