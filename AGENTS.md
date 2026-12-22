@@ -5,10 +5,12 @@ running supported BF16 language models under limited GPU memory. Package code
 lives under `afterimage/` (a flat layout, not `src/`); tests and benchmark
 evidence must distinguish measured results from projections.
 
-For work on the speculative-decoding paper, start with
-`paper/paper2-speculation/PLAN.md` when the local manuscript workspace is
-available. Its opening section gives the current experiment order and links
-to the evidence for each comparison. The manuscript workspace is gitignored.
+For work on a paper, start with `paper/README.md` when the local manuscript
+workspace is available. It lists each paper's folder and latest draft and the
+rules for drafts, archives and figure code. For the speculative-decoding paper,
+`paper/paper2-split-weights/PLAN.md` gives the current experiment order and
+links to the evidence for each comparison. The manuscript workspace is
+gitignored.
 
 ## Focused commands
 
