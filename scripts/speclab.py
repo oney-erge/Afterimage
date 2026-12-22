@@ -379,8 +379,13 @@ def cmd_poc(args) -> int:
     cmd = [sys.executable, str(pathlib.Path(__file__).resolve()), "campaign", "--plan", "poc",
            "--out", str(out)] + (["--h19", str(h19)] if h19.exists() else [])
     if is_root:  # hand the campaign to the normal user: model caches stay theirs
-        user = os.environ.get("SPECLAB_USER") or os.environ.get("SUDO_USER") or "oneye"
-        cmd = ["runuser", "-u", user, "--", "env", "HOME=/home/%s" % user] + cmd
+        import pwd
+        user = os.environ.get("SPECLAB_USER") or os.environ.get("SUDO_USER")
+        if not user:  # fall back to the owner of this checkout
+            user = pwd.getpwuid(pathlib.Path(__file__).stat().st_uid).pw_name
+        if user == "root":
+            raise SystemExit("set SPECLAB_USER to the account that owns the model caches")
+        cmd = ["runuser", "-u", user, "--", "env", "HOME=%s" % pwd.getpwnam(user).pw_dir] + cmd
     note("quick-check campaign: %s" % " ".join(cmd[-8:]))
     rc = subprocess.run(cmd).returncode
     note("finished (exit %d): %s" % (rc, out / "consolidated" / "POC_VERDICTS.md"))
