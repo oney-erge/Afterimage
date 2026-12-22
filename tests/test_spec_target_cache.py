@@ -11,8 +11,11 @@ class _FakeDynamicCache:
     def get_seq_length(self):
         return self.length
 
-    def crop(self, maximum_length):
-        self.length = min(self.length, maximum_length)
+    def crop(self, tokens_to_remove):
+        # Same contract as current Transformers: a count to remove, never a length.
+        if tokens_to_remove > 0:
+            raise ValueError("crop takes a negative count")
+        self.length = max(0, self.length + tokens_to_remove)
 
 
 def _engine(cache_length):

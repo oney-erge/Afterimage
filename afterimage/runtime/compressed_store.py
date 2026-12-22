@@ -42,6 +42,18 @@ class CompressedLayer:
         return self.sign_mantissa.numel() * 2  # bf16, 2 bytes/weight
 
 
+def compressed_layer_from_arrays(meta: dict, arrays: dict) -> CompressedLayer:
+    """Build the decoded-weight descriptor used by the runtime and store conversion."""
+    shape = tuple(meta["shape"])
+    encoded = ChunkedEncoded(
+        packed=arrays["packed"], chunk_offsets=arrays["chunk_offsets"],
+        chunk_nbytes=arrays["chunk_nbytes"], sym_lut=arrays["sym_lut"],
+        len_lut=arrays["len_lut"], max_bits=int(meta["max_bits"]),
+        chunk_size=int(meta["chunk_size"]), n_symbols=int(meta["n_symbols"]), shape=shape,
+    )
+    return CompressedLayer(torch.from_numpy(arrays["sign_mantissa"]), encoded, shape)
+
+
 EXPONENT_SHIFT = 7
 
 

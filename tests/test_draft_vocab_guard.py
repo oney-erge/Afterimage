@@ -52,3 +52,23 @@ def test_generate_speculative_rejects_a_mismatched_draft_vocab():
         engine.generate_speculative(
             torch.tensor([[1, 2, 3]]), max_new_tokens=1,
             draft_model=_draft(128256))
+
+
+def test_generate_speculative_temperature_zero_commits_target_argmax():
+    engine = _engine()
+    engine.adapter.output_head.weight = torch.zeros(2, 1)
+    engine.trace = types.SimpleNamespace(enabled=False)
+
+    class Draft:
+        config = types.SimpleNamespace(vocab_size=2)
+
+        def __call__(self, input_ids):
+            assert not torch.is_grad_enabled()
+            return types.SimpleNamespace(logits=torch.tensor([[[2.0, -2.0]]]))
+
+    def forward(input_ids, **kwargs):
+        return torch.tensor([[[-2.0, 2.0]]]).expand(1, input_ids.shape[1], 2)
+
+    engine.forward_logits = forward
+    assert engine.generate_speculative(torch.tensor([[0]]), 2, Draft(), temperature=0).tolist() == [[0, 1, 1]]
+    assert engine.stats.spec_accepted_tokens == 0
