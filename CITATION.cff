@@ -7,7 +7,7 @@ authors:
   - given-names: "Oney"
     family-names: "Erge"
     alias: "oney-erge"
-    # Add an ORCID here once available: orcid: "https://orcid.org/..."
+    orcid: "https://orcid.org/0000-0002-2687-9135"
 url: "https://github.com/oney-erge/Afterimage"
 repository-code: "https://github.com/oney-erge/Afterimage"
 license: Apache-2.0
@@ -20,10 +20,25 @@ preferred-citation:
     - given-names: "Oney"
       family-names: "Erge"
       alias: "oney-erge"
-  # Fill in once the arXiv submission is assigned an identifier, e.g.:
-  #   identifiers:
-  #     - type: other
-  #       value: "arXiv:26XX.XXXXX"
-  #       description: "arXiv preprint"
-  #   url: "https://arxiv.org/abs/26XX.XXXXX"
+      orcid: "https://orcid.org/0000-0002-2687-9135"
   year: 2026
+  month: 10
+  publisher:
+    name: "Zenodo"
+  doi: "10.5281/zenodo.23322525"
+  url: "https://oneyerge.com/papers/weight-placement/"
+references:
+  - type: article
+    title: "Tree-Based Speculative Decoding With a Reusable Parallel Draft Model"
+    notes: "The code is in afterimage/speclab."
+    authors:
+      - given-names: "Oney"
+        family-names: "Erge"
+        alias: "oney-erge"
+        orcid: "https://orcid.org/0000-0002-2687-9135"
+    year: 2026
+    month: 12
+    publisher:
+      name: "Zenodo"
+    doi: "10.5281/zenodo.25511609"
+    url: "https://oneyerge.com/papers/tree-speculative-decoding/"

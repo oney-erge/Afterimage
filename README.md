@@ -17,7 +17,8 @@
   <a href="#results">Results</a> ·
   <a href="docs/USAGE.md">Usage</a> ·
   <a href="docs/h65/README.md">H6.5 paper</a> ·
-  <a href="docs/README.md">Documentation</a>
+  <a href="docs/README.md">Documentation</a> ·
+  <a href="https://oneyerge.com/projects/afterimage/">Project page</a>
 </p>
 
 Afterimage stores model weights losslessly and streams them through limited GPU
