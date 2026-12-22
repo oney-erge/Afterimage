@@ -587,6 +587,10 @@ def cmd_live(args) -> int:
         raise ValueError("--fixed-tokens requires --max-tokens")
     if args.fixed_tokens and args.reference_length:
         raise ValueError("choose fixed tokens or each prompt's reference length")
+    ordered = getattr(args, "preserve_corpus_order", False)
+    if ordered and (args.resume or args.fixed_tokens or args.calib_frac != 0):
+        raise ValueError("--preserve-corpus-order requires --calib-frac 0 and a fresh run "
+                         "without --resume or --fixed-tokens")
     if args.natural_eos and (args.fixed_tokens or args.reference_length or not args.max_tokens):
         raise ValueError("--natural-eos needs --max-tokens and no other length mode")
     if not args.draft and not args.bitsplit and not args.subspec and any(m != "ar" for m in methods):
@@ -616,7 +620,9 @@ def cmd_live(args) -> int:
         print("live mode needs the GPU")
         return 1
     meta, cases = corpus_mod.load_corpus(args.corpus)
-    calib, evaluation = corpus_mod.split(cases, args.calib_frac)
+    calib, evaluation = corpus_mod.split(cases, args.calib_frac, preserve_order=ordered)
+    if ordered and args.cases != len(evaluation):
+        raise ValueError("--cases must match the complete ordered schedule")
     if args.fit_corpus:
         if not args.train or args.calib_frac != 0:
             raise ValueError("--fit-corpus requires --train and --calib-frac 0")
@@ -766,6 +772,7 @@ def cmd_live(args) -> int:
                  capture_trees=args.capture_trees,
                  audit_mismatches=args.audit_mismatches,
                  metadata={"vram_cap_gb": total_cap, "target_budget_gb": target_budget,
+                           **({"planned_case_order": [c.case_id for c in evaluation]} if ordered else {}),
                            "fast_verify_mask": os.environ.get("AFTERIMAGE_FAST_VERIFY_MASK") != "0",
                            "reference_length": args.reference_length,
                            "natural_eos": args.natural_eos,
@@ -1207,6 +1214,8 @@ def main(argv=None) -> int:
     p.add_argument("--audit-mismatches", action="store_true",
                    help="after timing, check each first greedy mismatch with a plain pass at the identical prefix")
     p.add_argument("--order-seed", type=int, help="seed the counterbalanced method order")
+    p.add_argument("--preserve-corpus-order", action="store_true",
+                   help="use every case in file order, including warm-ups (requires --calib-frac 0)")
     p.add_argument("--capture-trees", action="store_true", help="save inputs for paired verifier passes")
     p.add_argument("--h19", help="H19 sweep: measured profile for @stream-measured methods "
                                  "and the model-vs-measured check")

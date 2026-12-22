@@ -168,8 +168,15 @@ def load_corpus(path: str | pathlib.Path) -> tuple[dict, list[Case]]:
     return data, cases
 
 
-def split(cases: list[Case], calib_frac: float, seed: int = 0) -> tuple[list[Case], list[Case]]:
-    """Deterministic calibration/evaluation split, stratified by task."""
+def split(cases: list[Case], calib_frac: float, seed: int = 0, *,
+          preserve_order: bool = False) -> tuple[list[Case], list[Case]]:
+    """Stratify by task unless a complete evaluation schedule is supplied."""
+    if preserve_order:
+        if calib_frac != 0:
+            raise ValueError("--preserve-corpus-order requires --calib-frac 0")
+        if len({c.case_id for c in cases}) != len(cases):
+            raise ValueError("an ordered schedule requires unique case IDs")
+        return [], list(cases)
     rng = random.Random(seed)
     by_task: dict[str, list[Case]] = {}
     for c in cases:
