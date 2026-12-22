@@ -225,6 +225,7 @@ def test_budget_and_long_follow_ups_write_their_verdict_sections(tmp_path):
 def test_decisive_cell_runs_a_compact_drafter_from_a_checkpoint(tmp_path):
     """The decisive plan's drafters are compact specs loaded from a checkpoint: the
     campaign loads one, names its source after the drafter and runs the decisive set."""
+    pytest.importorskip("accelerate")  # loads a compact checkpoint into an empty model
     import torch
     from transformers import AutoModelForCausalLM, Qwen3Config
     cfg = Qwen3Config(vocab_size=128, hidden_size=128, intermediate_size=256,

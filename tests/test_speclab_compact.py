@@ -97,6 +97,7 @@ def _linears(model):
 
 
 def test_compact_split_model_gives_the_high_view_logits_exactly(tmp_path):
+    pytest.importorskip("accelerate")  # loads a compact checkpoint into an empty model
     ref = _tiny(tmp_path)
     ids = torch.tensor([[5, 17, 99, 3, 250]])
     for m in (3, 0):
@@ -117,6 +118,7 @@ def test_compact_split_model_gives_the_high_view_logits_exactly(tmp_path):
 
 @pytest.mark.parametrize("kind", ["fp8", "int4", "nf4"])
 def test_compact_copies_load_and_mostly_agree_with_the_target(tmp_path, kind):
+    pytest.importorskip("accelerate")  # loads a compact checkpoint into an empty model
     ref = _tiny(tmp_path)
     ids = torch.tensor([[5, 17, 99, 3, 250, 7, 8, 9]])
     model = compact.load_compact("compact:%s,kind=%s" % (tmp_path / "tiny", kind), "cpu",
@@ -128,6 +130,7 @@ def test_compact_copies_load_and_mostly_agree_with_the_target(tmp_path, kind):
 
 
 def test_compact_awq_checkpoint_dequantizes_every_layer(tmp_path):
+    pytest.importorskip("accelerate")  # loads a compact checkpoint into an empty model
     from safetensors.torch import save_file
     ref = _tiny(tmp_path)
     src = tmp_path / "tiny"
@@ -210,6 +213,7 @@ def test_rate_distortion_allocation_gives_bits_where_they_cut_error_most():
 
 
 def test_n1_residency_fills_its_budget_and_stays_lossless_in_the_limit(tmp_path):
+    pytest.importorskip("accelerate")  # loads a compact checkpoint into an empty model
     ref = _tiny(tmp_path)
     ids = torch.tensor([[5, 17, 99, 3, 250]])
     lin_params = sum(m.in_features * m.out_features for m in ref.modules()
@@ -231,6 +235,7 @@ def test_n1_residency_fills_its_budget_and_stays_lossless_in_the_limit(tmp_path)
 def test_subspec_drafter_shares_exact_layers_and_substitutes_the_rest(tmp_path):
     """SubSpec (arXiv:2509.18344): resident layers exact, offloaded layers by their AWQ
     substitute (with that layer's own AWQ norms); embeddings and head exact."""
+    pytest.importorskip("accelerate")  # loads a compact checkpoint into an empty model
     from safetensors.torch import save_file
     ref = _tiny(tmp_path)
     src, out = tmp_path / "tiny", tmp_path / "tiny-AWQ"
