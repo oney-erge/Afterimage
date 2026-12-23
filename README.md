@@ -17,7 +17,8 @@
   <a href="#results">Results</a> ·
   <a href="docs/USAGE.md">Usage</a> ·
   <a href="docs/h65/README.md">H6.5 paper</a> ·
-  <a href="docs/README.md">Documentation</a>
+  <a href="docs/README.md">Documentation</a> ·
+  <a href="https://oneyerge.com/projects/afterimage/">Project page</a>
 </p>
 
 Afterimage stores model weights losslessly and streams them through limited GPU
@@ -131,6 +132,12 @@ The H6.5 work is a separate, schedule-aware placement method for large models
 under limited memory, with confirmatory live evidence on Llama-3.3-70B. Start
 with the [H6.5 paper guide](docs/h65/README.md),
 which links its frozen measurements and reproduction material.
+
+The test bench for speculative decoding is in `afterimage/speclab` and is run
+with `scripts/speclab.py`. It compares methods that propose several tokens for
+one check by the target model (a single sequence, a tree, etc.) with the same
+draft model and the same verification. `python scripts/speclab.py smoke` runs
+it with small random models on the CPU, without any download.
 
 [Documentation home](docs/README.md) points to setup, usage, configuration,
 FAQ, troubleshooting, architecture, and reproduction material. If you use the

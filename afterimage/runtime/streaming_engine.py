@@ -49,7 +49,9 @@ import torch
 
 from .binstore import BinaryWeightReader, BinaryWeightWriter, blobref_to_dict
 from .adapters import classify_config, resolve_model_adapter
-from .compressed_store import CompressedLayer, compress_layer, decompress_layer_gpu
+from .compressed_store import (
+    CompressedLayer, compress_layer, compressed_layer_from_arrays, decompress_layer_gpu,
+)
 from .config import EngineConfig
 from .controllers import PrefetchObservation, build_prefetch_controller
 from .critical_path import CriticalPathProfile, TraceRecorder
@@ -62,6 +64,41 @@ from .critical_path import CriticalPathProfile, TraceRecorder
 # version 1 and refuses, rather than failing deep inside tensor decoding
 # with a confusing KeyError on "blobs".
 CURRENT_SCHEMA_VERSION = 2
+
+_CUDA_CAP_LOCK = threading.Lock()
+_CUDA_CAPS: dict[int, tuple[float, dict[object, float]]] = {}
+
+
+@contextlib.contextmanager
+def _cuda_allocator_cap(device: torch.device, cap_gb: float):
+    """Keep process-wide CUDA limits scoped to the engines using them."""
+    index = device.index if device.index is not None else torch.cuda.current_device()
+    total = torch.cuda.get_device_properties(index).total_memory
+    requested = min(1.0, cap_gb * 1e9 / total)
+    owner = object()
+    with _CUDA_CAP_LOCK:
+        if index in _CUDA_CAPS:
+            baseline, limits = _CUDA_CAPS[index]
+        else:
+            read_fraction = getattr(torch.cuda, "get_per_process_memory_fraction", None)
+            baseline = read_fraction(index) if read_fraction is not None else 1.0
+            if not 0 <= baseline <= 1:
+                baseline = 1.0
+            limits = {}
+        effective = min(baseline, requested, *limits.values())
+        torch.cuda.set_per_process_memory_fraction(effective, index)
+        limits[owner] = requested
+        _CUDA_CAPS[index] = (baseline, limits)
+    try:
+        print("VRAM capped to %.2f GB (%.1f%% of %.2f GB device)"
+              % (effective * total / 1e9, effective * 100, total / 1e9), flush=True)
+        yield
+    finally:
+        with _CUDA_CAP_LOCK:
+            del limits[owner]
+            if not limits:
+                del _CUDA_CAPS[index]
+            torch.cuda.set_per_process_memory_fraction(min((baseline, *limits.values())), index)
 
 
 @dataclasses.dataclass
@@ -489,6 +526,29 @@ class StreamingLosslessModel:
                     (preflight.reason, preflight.requested_bytes / 1e9))
         self.store = pathlib.Path(store_dir)
         self.manifest = json.loads((self.store / "manifest.json").read_text())
+        from .w12_store import W12_SCHEMA_VERSION
+        self.uses_w12 = self.manifest.get("schema_version") == W12_SCHEMA_VERSION
+        self._w12_base = {}
+        self._w12_gpu_low = set()
+        self._w12_layout = None
+        self._w12_drafting = False
+        # fused draft matmuls (w12_kernels.py): key -> DraftOperand, and the layers whose
+        # every W12 weight is fused (they load and free nothing while drafting)
+        self._w12_draft_ops: dict = {}
+        self._w12_fused_layers: set = set()
+        # SubSpec drafting (speclab/subspec_live.py): every weight the engine does not keep
+        # resident comes from a substitute (key -> callable returning the tensor), resident
+        # weights are used as they are, and nothing is read from disk while drafting
+        self._sub_drafting = False
+        self._substitutes: dict = {}
+        self._sub_fused: dict = {}   # key -> AWQ PackedLinear drafted by the fused kernel
+        if self.uses_w12:
+            if (self.config.quantize is not None or self.config.lm_head_policy != "full"
+                    or self.config.lm_head_slice_rows
+                    or self.config.representation_policy != "uniform"
+                    or self.config.placement_policy != "traffic_density"
+                    or self.config.vram_budget_gb is None):
+                raise ValueError("W12 requires a VRAM budget and the full, exact default format policies")
         self._check_store_integrity()
         self._representation_plan = None
         self._representation_names: dict[str, str] = {}
@@ -527,11 +587,6 @@ class StreamingLosslessModel:
         self._current_forward_start_event: str | None = None
         self._forward_index = 0
 
-        self._reader = BinaryWeightReader(self.store / "weights.bin")
-        n_prefetch_readers = max(1, self._prefetch_pool_depth)
-        self._prefetch_readers = (
-            [BinaryWeightReader(self.store / "weights.bin") for _ in range(n_prefetch_readers)]
-            if self.prefetch else [])
         self._prefetch_cache: dict[int, tuple[dict, int, int]] = {}
         self._prefetch_threads: dict[int, threading.Thread] = {}
         self._prefetch_started_at: dict[int, float] = {}
@@ -542,6 +597,8 @@ class StreamingLosslessModel:
         config_source = pathlib.Path(source_dir) if source_dir is not None else model_id
         hf_cfg = AutoConfig.from_pretrained(config_source, trust_remote_code=False)
         self.hf_cfg = hf_cfg
+        if self.uses_w12 and hf_cfg.model_type not in ("qwen3", "llama"):
+            raise ValueError("W12 streaming is implemented for dense Qwen3 and Llama checkpoints")
         classification = classify_config(hf_cfg)
         auto_model = (
             AutoModelForImageTextToText
@@ -563,14 +620,19 @@ class StreamingLosslessModel:
         self._ram_cache: dict[str, torch.Tensor] = {}
         self._ram_cache_pageable_keys: set[str] = set()
 
-        vram_cap_gb = self.config.vram_cap_gb
-        if vram_cap_gb is not None and torch.cuda.is_available():
-            total = torch.cuda.get_device_properties(0).total_memory
-            frac = min(1.0, (vram_cap_gb * 1e9) / total)
-            torch.cuda.set_per_process_memory_fraction(frac, 0)
-            print("VRAM capped to %.2f GB (%.1f%% of %.2f GB device)"
-                  % (vram_cap_gb, frac * 100, total / 1e9), flush=True)
+        with contextlib.ExitStack() as resources:
+            cap = self.config.vram_cap_gb
+            target_device = torch.device(self.device)
+            if cap is not None and target_device.type == "cuda" and torch.cuda.is_available():
+                resources.enter_context(_cuda_allocator_cap(target_device, cap))
+            weights_path = self.store / "weights.bin"
+            self._reader = resources.enter_context(BinaryWeightReader(weights_path))
+            self._prefetch_readers = [resources.enter_context(BinaryWeightReader(weights_path))
+                                      for _ in range(self._prefetch_pool_depth)]
+            self._initialize_resident()
+            self._resources = resources.pop_all()
 
+    def _initialize_resident(self) -> None:
         if (
             self.config.lm_head_policy == "certified_mips"
             and not self.adapter.capabilities.supports_certified_head
@@ -580,7 +642,15 @@ class StreamingLosslessModel:
                 % self.adapter.capabilities.layout
             )
 
+        if self.uses_w12:
+            from .w12_store import W12_BASE_FILE, read_base
+            with BinaryWeightReader(self.store / W12_BASE_FILE) as reader:
+                self._w12_base = {key: read_base(reader, meta, self.device)
+                                  for key, meta in self.manifest["tensors"].items()
+                                  if "w12_base" in meta}
+            self._install_w12_draft_kernel()
         self._materialize_resident()
+        self._install_draft_norms()
         self._install_expert_streaming()
         if (self.config.lm_head_policy == "certified_mips"
                 and self._tier.get(self.CHUNKED_HEAD_KEY) != "vram"):
@@ -774,6 +844,8 @@ class StreamingLosslessModel:
         }
 
     def _ram_format_for(self, key: str) -> str:
+        if key in self._w12_base:
+            return "compressed"
         name = self._representation_names.get(key)
         if name == "compressed_ram":
             return "compressed"
@@ -783,6 +855,8 @@ class StreamingLosslessModel:
 
     def representation_summary(self) -> dict | None:
         """Byte-weighted physical mix used by a materialized live plan."""
+        if self._w12_layout is not None:
+            return {"policy": "w12_split", **self._w12_layout}
         if self._representation_plan is None:
             return None
         by_name: dict[str, dict[str, int]] = {}
@@ -822,12 +896,12 @@ class StreamingLosslessModel:
         self-draft tests, which close() shortly after touching only a few
         layers.
         """
-        self.quiesce_prefetch()
-        self._reader.close()
-        for r in self._prefetch_readers:
-            r.close()
-        if self.config.trace_output:
-            self.trace.save(self.config.trace_output)
+        try:
+            self.quiesce_prefetch()
+            if self.config.trace_output:
+                self.trace.save(self.config.trace_output)
+        finally:
+            self._resources.close()
 
     def __enter__(self):
         return self
@@ -847,7 +921,7 @@ class StreamingLosslessModel:
         the expensive, explicit, opt-in full check.
         """
         version = self.manifest.get("schema_version")
-        if version != CURRENT_SCHEMA_VERSION:
+        if version != CURRENT_SCHEMA_VERSION and not self.uses_w12:
             raise RuntimeError(
                 "store at %s has schema_version=%r, this code expects %d. "
                 "Old .npz-based stores predate this field entirely and are "
@@ -869,6 +943,14 @@ class StreamingLosslessModel:
                 "is incomplete or was corrupted; recompress it. (Run "
                 "binstore.verify_store() for a full checksum pass.)"
                 % (weights_path, expected_min_size, actual_size))
+        if self.uses_w12:
+            from .w12_store import W12_BASE_FILE
+            base_path = self.store / W12_BASE_FILE
+            expected = max((ref["offset"] + ref["nbytes"]
+                            for meta in self.manifest["tensors"].values()
+                            for ref in meta.get("w12_base", {}).values()), default=0)
+            if not expected or not base_path.is_file() or base_path.stat().st_size < expected:
+                raise RuntimeError("W12 base file is absent or truncated: %s" % base_path)
 
     # -- residency planning ------------------------------------------------
 
@@ -912,6 +994,26 @@ class StreamingLosslessModel:
         never considered for residency at all -- by bus-traffic-avoided per
         byte, and fills VRAM then RAM greedily.
         """
+        if self.uses_w12:
+            from .vram_planner import DEFAULT_ACTIVATION_SLACK_BYTES, kv_cache_bytes_per_token
+            from .w12 import RECONSTRUCTION_BLOCK_ELEMS
+            from .w12_store import split_placement
+
+            group_bytes: dict[str, int] = {}
+            for key, meta in self.manifest["tensors"].items():
+                if "w12_base" in meta:
+                    group = (key.removeprefix(self.adapter.layer_prefix + ".").split(".", 1)[0]
+                             if self.adapter.is_layer_key(key) else key)
+                    group_bytes[group] = group_bytes.get(group, 0) + int(meta["orig_bytes"])
+            workspace = (max(group_bytes.values(), default=0) + 40 * RECONSTRUCTION_BLOCK_ELEMS
+                         + DEFAULT_ACTIVATION_SLACK_BYTES + int(cfg.vram_safety_margin_gb * 1e9))
+            if cfg.max_context is not None:
+                workspace += kv_cache_bytes_per_token(self.hf_cfg) * cfg.max_context
+            tiers, self._w12_gpu_low, self._w12_layout = split_placement(
+                self.manifest, cap_bytes=int(cfg.vram_budget_gb * 1e9),
+                host_bytes=int((cfg.ram_budget_gb or 0) * 1e9), scratch_bytes=workspace)
+            return tiers
+
         if self._representation_plan is not None:
             mapping = {
                 "compressed_disk": "disk",
@@ -944,10 +1046,15 @@ class StreamingLosslessModel:
             tiers[chunked_head] = "disk"
 
         if not cfg.uses_tiered_residency:
+            K = cfg.resident_layers or 0
             for key in self.manifest["tensors"]:
                 if key in tiers:
                     continue
-                tiers[key] = "disk" if self.adapter.is_layer_key(key) else "vram"
+                if self.adapter.is_layer_key(key):
+                    idx = int(key.removeprefix(self.adapter.layer_prefix + ".").split(".", 1)[0])
+                    tiers[key] = "vram" if idx < K else "disk"
+                else:
+                    tiers[key] = "vram"
             return tiers
 
         from .vram_planner import plan_from_manifest
@@ -1075,6 +1182,28 @@ class StreamingLosslessModel:
                        dependencies: tuple[str, ...] = ()) -> torch.Tensor:
         meta = self.manifest["tensors"][key]
 
+        if key in self._w12_base:
+            from .w12 import decode
+
+            start = time.perf_counter()
+            b = arrays["b"]
+            if isinstance(b, np.ndarray):
+                b = torch.from_numpy(b)
+            if b.device.type == "cpu" and str(self.device).startswith("cuda"):
+                self.stats.h2d_bytes += b.numel()
+            out = decode(dataclasses.replace(self._w12_base[key], b=b))
+            if self.trace.enabled:
+                self._synchronize_device()
+            end = time.perf_counter()
+            self.stats.decode_seconds += end - start
+            event_id = self.trace.record(
+                "decode", "cuda-default", start, end, tensor_key=key,
+                dependencies=self._event_dependencies(self._last_read_event.pop(key, None),
+                                                      *dependencies),
+                metadata={"sweep": self._forward_index, "w12": True})
+            self._remember_layer_prepare(key, event_id)
+            return out
+
         if not meta["compressed"]:
             if meta.get("row_gather"):
                 raise RuntimeError(
@@ -1151,24 +1280,7 @@ class StreamingLosslessModel:
         Shared by whole-tensor decode (_decode_tensor) and block decode
         (the chunked lm_head projection), so both read the identical
         metadata and cannot drift apart."""
-        meta = self.manifest["tensors"][key]
-        from .huffman_chunked import ChunkedEncoded
-        enc = ChunkedEncoded(
-            packed=arrays["packed"],
-            chunk_offsets=arrays["chunk_offsets"],
-            chunk_nbytes=arrays["chunk_nbytes"],
-            sym_lut=arrays["sym_lut"],
-            len_lut=arrays["len_lut"],
-            max_bits=int(meta["max_bits"]),
-            chunk_size=int(meta["chunk_size"]),
-            n_symbols=int(meta["n_symbols"]),
-            shape=tuple(meta["shape"]),
-        )
-        return CompressedLayer(
-            sign_mantissa=torch.from_numpy(arrays["sign_mantissa"]),
-            encoded=enc,
-            shape=tuple(meta["shape"]),
-        )
+        return compressed_layer_from_arrays(self.manifest["tensors"][key], arrays)
 
     def _load_tensor(self, key: str, *,
                      dependencies: tuple[str, ...] = ()) -> torch.Tensor:
@@ -1329,6 +1441,8 @@ class StreamingLosslessModel:
                         # on every token instead of a memcpy. See
                         # EngineConfig.ram_tier_format.
                         arrays, _, _, _ = self._read_tensor_arrays(key)
+                        if key in self._w12_gpu_low:
+                            arrays["b"] = torch.from_numpy(arrays["b"]).to(self.device)
                         self._ram_cache[key] = arrays
                     else:
                         # Decode through one transient GPU tensor, copy it to
@@ -1742,6 +1856,25 @@ class StreamingLosslessModel:
 
     def _load_layer(self, idx: int) -> None:
         self.control.checkpoint()  # pause/cancel boundary: one layer at a time
+        if self._sub_drafting:
+            layer = self.layers[idx]
+            for pname, _ in layer.named_parameters():
+                key = self.adapter.layer_key(idx, pname)
+                make = self._substitutes.get(key)
+                if make is not None and key not in self._sub_fused:
+                    self._set_param(layer, pname, make())
+            return
+        if self._w12_drafting:
+            if idx in self._w12_fused_layers:
+                return  # every weight drafts from its resident bytes (w12_kernels.py)
+            from .w12 import draft_view
+
+            layer = self.layers[idx]
+            for pname, _ in layer.named_parameters():
+                key = self.adapter.layer_key(idx, pname)
+                if key in self._w12_base and key not in self._w12_draft_ops:
+                    self._set_param(layer, pname, draft_view(self._w12_base[key]))
+            return
         demand_time = time.perf_counter()
         cached = None
         ready_before_wait = False
@@ -1891,7 +2024,12 @@ class StreamingLosslessModel:
 
         def make_post(idx):
             def post(module, args, kwargs, output):
-                self._synchronize_device()
+                if (self._w12_drafting and idx in self._w12_fused_layers
+                        and not self.trace.enabled):
+                    return output  # nothing was loaded, so nothing to wait for or free
+                if not (self._sub_drafting and self._sub_fused):
+                    # (substitute drafting reads nothing from disk: no wait needed)
+                    self._synchronize_device()
                 if self.trace.enabled or self.config.prefetch_policy == "mpc":
                     end = time.perf_counter()
                     start = self._layer_compute_start.pop(idx, end)
@@ -2002,6 +2140,12 @@ class StreamingLosslessModel:
         is the point of exposing it as a budget rather than hardcoding it.
         """
         def load_key(key: str, dependencies: tuple[str, ...]) -> torch.Tensor:
+            if self._sub_drafting and key in self._substitutes:
+                return self._substitutes[key]()
+            if self._w12_drafting and key in self._w12_base:
+                from .w12 import draft_view
+
+                return draft_view(self._w12_base[key])
             if self._tier.get(key) == "ram":
                 cached = self._ram_cache[key]
                 if self._ram_format_for(key) == "compressed":
@@ -2040,6 +2184,8 @@ class StreamingLosslessModel:
                     dependencies = module_demand(mn)
                     for pn in pns:
                         key = mn + "." + pn
+                        if self._w12_drafting and key in self._w12_draft_ops:
+                            continue  # the fused draft matmul reads the resident bytes
                         self._set_param(
                             module, pn, load_key(key, dependencies))
                     return None
@@ -2047,6 +2193,9 @@ class StreamingLosslessModel:
 
             def make_post(mn, pns):
                 def post(module, args, kwargs, output):
+                    if self._w12_drafting and all(
+                            mn + "." + pn in self._w12_draft_ops for pn in pns):
+                        return output
                     self._synchronize_device()
                     for pn in pns:
                         self._to_meta_param(module, pn)
@@ -2119,7 +2268,11 @@ class StreamingLosslessModel:
             raise RuntimeError(
                 "spec_target_cache requires DynamicCache.crop(); disable it "
                 "for this Transformers/model version")
-        crop(maximum_length)
+        # A count to remove (negative) is accepted by every Transformers
+        # release; newer releases reject an absolute length.
+        extra = self._kv_cache_length() - maximum_length
+        if extra > 0:
+            crop(-extra)
         actual = self._kv_cache_length()
         if actual != maximum_length:
             raise RuntimeError(
@@ -2151,9 +2304,124 @@ class StreamingLosslessModel:
         self._initial_forward_kwargs = dict(values or {})
 
     @torch.no_grad()
-    def forward_logits(self, input_ids: torch.Tensor, use_cache: bool = False) -> torch.Tensor:
+    def forward_substitute_draft(self, **kwargs):
+        """Run the shared model as SubSpec's drafter: resident weights as they are, every
+        other weight from its substitute (``self._substitutes``), no disk reads."""
+        if not self._substitutes:
+            raise RuntimeError("substitute drafting needs substitutes (speclab/subspec_live.py)")
+        self._sub_drafting = True
+        try:
+            return self.model(**kwargs)
+        finally:
+            self._sub_drafting = False
+
+    def tiers_at(self, vram_budget_gb: float) -> dict[str, str]:
+        """The tier every tensor would get at another VRAM budget (planning only)."""
+        return self._compute_tier_assignment(
+            dataclasses.replace(self.config, vram_budget_gb=vram_budget_gb))
+
+    def _install_w12_draft_kernel(self) -> None:
+        """Route every W12 linear's draft matmul through the fused FP8 kernel
+        (w12_kernels.py). The drafter then reads only the resident A+E bytes instead of
+        building a BF16 copy of each weight on every draft call; the exact verification
+        path is unchanged. Set AFTERIMAGE_W12_DRAFT_KERNEL=0 to keep the reference path."""
+        from . import w12_kernels
+
+        if not self._draft_kernels_enabled():
+            return
+        for key, planes in self._w12_base.items():
+            mod_name, _, pname = key.rpartition(".")
+            if pname != "weight" or not mod_name:
+                continue
+            module = self.model.get_submodule(mod_name)
+            if not isinstance(module, torch.nn.Linear) or planes.ae.dim() != 2:
+                continue
+            op = w12_kernels.prepare(planes)
+            self._w12_draft_ops[key] = op
+            module.forward = self._w12_draft_forward(module, key, op, module.forward)
+        for idx, layer in enumerate(self.layers):
+            keys = [self.adapter.layer_key(idx, p) for p, _ in layer.named_parameters()]
+            w12 = [k for k in keys if k in self._w12_base]
+            if w12 and all(k in self._w12_draft_ops for k in w12):
+                self._w12_fused_layers.add(idx)
+        w12_kernels.warm_up(list(self._w12_draft_ops.values()), self.device)
+
+    def _draft_kernels_enabled(self) -> bool:
+        """Fused draft kernels (w12_kernels.py) for every drafter that runs on this engine;
+        AFTERIMAGE_DRAFT_KERNELS=0 keeps the reference draft path."""
+        import os
+
+        from . import w12_kernels
+
+        return (os.environ.get("AFTERIMAGE_DRAFT_KERNELS", "1") != "0"
+                and w12_kernels.fast_draft_available(self.device))
+
+    def _install_draft_norms(self) -> None:
+        """One-kernel RMSNorm while either drafter (W12 or SubSpec) runs on this model;
+        the exact pass keeps the library's own forward."""
+        if self._draft_kernels_enabled():
+            from .w12_kernels import install_fused_norms
+
+            install_fused_norms(self.model, lambda: self._w12_drafting or self._sub_drafting)
+
+    def install_substitute_kernels(self, linears: dict) -> int:
+        """SubSpec drafting: AWQ substitutes (key -> compact.PackedLinear) multiply
+        through the fused 4-bit kernel instead of being dequantized on every draft call.
+        Returns how many are fused."""
+        if not self._draft_kernels_enabled():
+            return 0
+        from .w12_kernels import awq_fusable, awq_linear
+
+        for key, lin in linears.items():
+            mod_name, _, pname = key.rpartition(".")
+            module = self.model.get_submodule(mod_name) if mod_name else None
+            if pname != "weight" or not isinstance(module, torch.nn.Linear) \
+                    or not awq_fusable(lin):
+                continue
+            self._sub_fused[key] = lin
+
+            def forward(x, _key=key, _lin=lin, _exact=module.forward):
+                if self._sub_drafting and self._sub_fused.get(_key) is _lin:
+                    return awq_linear(x, _lin)
+                return _exact(x)
+            module.forward = forward
+        return len(self._sub_fused)
+
+    def _w12_draft_forward(self, module, key, op, exact_forward):
+        from .w12_kernels import draft_linear
+
+        def forward(x):
+            if self._w12_drafting and self._w12_draft_ops.get(key) is op:
+                return draft_linear(x, op, module.bias)
+            return exact_forward(x)
+        return forward
+
+    @torch.no_grad()
+    def forward_w12_draft(self, **kwargs):
+        """Run the shared model with only the resident draft weights materialized."""
+        if not self.uses_w12:
+            raise RuntimeError("W12 drafting requires a W12 store")
+        self._w12_drafting = True
+        try:
+            return self.model(**kwargs)
+        finally:
+            self._w12_drafting = False
+
+    @torch.no_grad()
+    def forward_logits(self, input_ids: torch.Tensor, use_cache: bool = False,
+                       attention_mask: torch.Tensor | None = None,
+                       position_ids: torch.Tensor | None = None,
+                       logits_to_keep: int = 0) -> torch.Tensor:
         """One full forward pass. transformers drives the stack; the hooks
         stream each layer's weights in and out around it.
+
+        attention_mask / position_ids (both optional, default unchanged
+        behaviour) let one pass verify a whole token tree: a 4D additive mask
+        in which each tree token sees the prefix and its own ancestors, and
+        position ids prefix_len + depth - 1 (afterimage/speclab/live.py).
+        The streamed weights are the same either way; bit-exactness against
+        an in-memory forward with the same mask is tested in
+        tests/test_speclab_live.py.
 
         compute_seconds is wall time MINUS whatever io_seconds/decode_seconds
         grew by during this call, not the raw wall time of the whole forward
@@ -2193,7 +2461,13 @@ class StreamingLosslessModel:
         h2d0 = self.stats.h2d_seconds
         t0 = time.perf_counter()
         self._begin_forward()
-        extra = self._initial_forward_kwargs if self._kv_cache is None else {}
+        extra = dict(self._initial_forward_kwargs) if self._kv_cache is None else {}
+        if attention_mask is not None:
+            extra["attention_mask"] = attention_mask
+        if position_ids is not None:
+            extra["position_ids"] = position_ids
+        if logits_to_keep:              # logits for the last positions only (0: all)
+            extra["logits_to_keep"] = logits_to_keep
         if use_cache:
             out = self.model(input_ids=input_ids, use_cache=True,
                              past_key_values=self._kv_cache, **extra)
@@ -2429,7 +2703,6 @@ class StreamingLosslessModel:
         return seq
 
     @torch.no_grad()
-    @torch.no_grad()
     def measure_candidate_sweep_latency(
             self, input_ids: torch.Tensor, candidate_counts: list[int]) -> list[dict]:
         """H19 (Candidate-Amortization Hypothesis, see afterimage/experiments.py):
@@ -2485,6 +2758,7 @@ class StreamingLosslessModel:
             })
         return results
 
+    @torch.no_grad()
     def generate_speculative(self, input_ids: torch.Tensor, max_new_tokens: int,
                              draft_model, k: int = 8, temperature: float = 1.0,
                              generator: torch.Generator | None = None) -> torch.Tensor:
@@ -2502,20 +2776,12 @@ class StreamingLosslessModel:
         therefore yield several accepted tokens instead of one, at
         unchanged bus traffic per sweep.
 
-        WHAT "LOSSLESS" MEANS HERE, and why this is validated differently
-        from generate_greedy: this samples from the target model's EXACT
-        distribution at the given temperature. It does not, and cannot,
-        reproduce generate_greedy's argmax sequence -- sampling and greedy
-        decoding are different decoding modes by definition, independent of
-        this implementation. Use generate_greedy where byte-identical-to-
-        greedy output is the requirement (e.g. the AirLLM head-to-head);
-        use this where throughput matters more and exact-distribution
-        sampling is what "lossless" needs to mean. Correctness for this
-        path means matching the target's distribution, which is what
-        tests/test_verify.py checks statistically, not token-for-token
-        equality against any other run.
+        Positive temperatures sample from the target's distribution. At
+        temperature zero the verifier commits the target's greedy token at
+        each position. As with adaptive decoding, numeric differences between
+        batched and sequential verification can break ties differently.
         """
-        from .verify import sample_categorical, speculative_sample_step
+        from .verify import sample_categorical, speculative_sample_step, temperature_probs
 
         draft_vocab = getattr(draft_model.config, "vocab_size", None)
         target_vocab = self.adapter.output_head.weight.shape[0]
@@ -2541,7 +2807,7 @@ class StreamingLosslessModel:
             draft_t0 = time.perf_counter()
             for _ in range(step_k):
                 dlogits = draft_model(input_ids=draft_seq).logits[:, -1, :]
-                probs = torch.softmax(dlogits[0] / temperature, dim=-1)
+                probs = temperature_probs(dlogits[0], temperature)
                 tok = sample_categorical(probs, generator)
                 draft_tokens.append(tok)
                 draft_probs.append(probs)
@@ -2555,11 +2821,10 @@ class StreamingLosslessModel:
             target_logits = self.forward_logits(
                 target_input, use_cache=self.config.spec_target_cache)
             target_probs = [
-                torch.softmax(target_logits[0, base + i, :] / temperature, dim=-1)
+                temperature_probs(target_logits[0, base + i, :], temperature)
                 for i in range(step_k)
             ]
-            bonus_probs = torch.softmax(
-                target_logits[0, base + step_k, :] / temperature, dim=-1)
+            bonus_probs = temperature_probs(target_logits[0, base + step_k, :], temperature)
 
             accepted, n_from_draft = speculative_sample_step(
                 draft_probs, target_probs, draft_tokens, bonus_probs, generator)

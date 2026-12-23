@@ -49,6 +49,25 @@ def test_early_truncation_counts_as_divergence():
     assert result.n_tokens_identical == 3
 
 
+def test_empty_identity_has_no_score():
+    for reference, candidate in [([], []), ([[]], [[]])]:
+        result = token_identity_rate(reference, candidate)
+        assert result.token_rate is None
+        assert result.prompt_rate is None
+        assert not result.is_lossless
+    mixed = token_identity_rate([[], [1]], [[], [1]])
+    assert mixed.n_prompts == 1
+    assert mixed.n_tokens_compared == 1
+    assert mixed.prompt_rate == 1.0
+
+
+def test_fully_masked_perplexity_has_no_score():
+    logits = torch.zeros((1, 4, 4))
+    targets = torch.zeros((1, 4), dtype=torch.long)
+    with pytest.raises(ValueError, match="unmasked target token"):
+        perplexity_from_logits(logits, targets, torch.zeros_like(targets))
+
+
 # --- perplexity ------------------------------------------------------------
 
 

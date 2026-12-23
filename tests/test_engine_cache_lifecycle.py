@@ -16,6 +16,8 @@ under test.
 """
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import pytest
 
 pytest.importorskip("fastapi")
@@ -138,7 +140,7 @@ class TestUnload:
         _patch_loading(monkeypatch, {"a": store_a}, engine_factory)
         cfg = EngineConfig()
         cache.get("a", cfg)
-        cache._last_completion_len = 42
+        cache._last_stats = {"seconds_per_token": 1.0}
 
         unloaded = cache.unload()
 
@@ -147,7 +149,7 @@ class TestUnload:
         assert cache._key is None
         assert cache._sm is None
         assert cache._tok is None
-        assert cache._last_completion_len is None
+        assert cache._last_stats is None
 
     def test_unload_also_releases_the_draft_model(self, tmp_path, monkeypatch):
         store_a = _prepare_store(tmp_path, "a")
@@ -171,6 +173,115 @@ class TestUnload:
         cache = app_module._EngineCache()
         assert cache.unload() is None
         assert cache._sm is None
+
+    def test_failed_close_clears_the_loaded_target_and_draft(self):
+        cache = app_module._EngineCache()
+
+        def fail():
+            raise RuntimeError("trace write failed")
+
+        cache._sm = SimpleNamespace(close=fail)
+        cache._tok = object()
+        cache._key = ("target", "profile")
+        cache._draft = object()
+        cache._draft_key = ("draft", "cpu")
+        cache._last_stats = {}
+        with pytest.raises(RuntimeError, match="trace write failed"):
+            cache.unload()
+        assert cache._sm is None and cache._tok is None and cache._key is None
+        assert cache._draft is None and cache._draft_key is None and cache._last_stats is None
+
+
+def test_greedy_profile_releases_draft_before_loading_target(tmp_path, monkeypatch):
+    from afterimage.runtime import streaming_engine
+
+    cache = app_module._EngineCache()
+
+    def load_target(*args, **kwargs):
+        if kwargs["config"].draft_mode == "none":
+            assert cache._draft is None and cache._draft_key is None
+        return _FakeEngine()
+
+    _patch_loading(monkeypatch, {"a": _prepare_store(tmp_path, "a")}, load_target)
+    monkeypatch.setattr(streaming_engine, "load_draft_model", lambda *a, **kw: object())
+    cache.get("a", EngineConfig(draft_mode="model"), draft_model_id="draft-x")
+    draft = cache.get_draft("draft-x", "cpu")
+    assert cache.get_draft("draft-x", "cpu") is draft
+    cache.get("a", EngineConfig())
+
+
+def test_failed_replacement_draft_keeps_cache_empty(monkeypatch):
+    from afterimage.runtime import streaming_engine
+
+    cache = app_module._EngineCache()
+
+    def load_draft(model_id, device):
+        assert cache._draft is None and cache._draft_key is None
+        if model_id == "fail":
+            raise RuntimeError("draft load failed")
+        return object()
+
+    monkeypatch.setattr(streaming_engine, "load_draft_model", load_draft)
+    cache.get_draft("draft-x", "cpu")
+    with pytest.raises(RuntimeError, match="draft load failed"):
+        cache.get_draft("fail", "cpu")
+    assert cache._draft is None and cache._draft_key is None
+
+
+def test_allocator_caps_restore_even_when_closed_out_of_order(monkeypatch):
+    import torch
+    from afterimage.runtime.streaming_engine import _cuda_allocator_cap
+
+    device = torch.device("cuda:1")
+    fractions = {1: 0.8}
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda _: SimpleNamespace(total_memory=1e10))
+    monkeypatch.setattr(torch.cuda, "get_per_process_memory_fraction", fractions.__getitem__, raising=False)
+    monkeypatch.setattr(torch.cuda, "set_per_process_memory_fraction",
+                        lambda fraction, index: fractions.__setitem__(index, fraction))
+
+    first = _cuda_allocator_cap(device, 2)
+    first.__enter__()
+    try:
+        with _cuda_allocator_cap(device, 4):
+            assert fractions[1] == 0.2
+            first.__exit__(None, None, None)
+            assert fractions[1] == 0.4
+    finally:
+        first.__exit__(None, None, None)
+    assert fractions[1] == 0.8
+
+
+def test_failed_engine_construction_releases_allocator_cap_and_readers(tmp_path, monkeypatch):
+    import json
+    import torch
+    from transformers import AutoConfig, Qwen3Config
+    from afterimage.runtime.streaming_engine import CURRENT_SCHEMA_VERSION, StreamingLosslessModel
+
+    store = tmp_path / "tiny"
+    store.mkdir()
+    (store / "manifest.json").write_text(json.dumps({"schema_version": CURRENT_SCHEMA_VERSION,
+                                                    "tensors": {}}), encoding="utf-8")
+    (store / "weights.bin").touch()
+    config = Qwen3Config(vocab_size=32, hidden_size=16, intermediate_size=32, num_hidden_layers=1,
+                         num_attention_heads=2, num_key_value_heads=1, head_dim=8)
+    monkeypatch.setattr(AutoConfig, "from_pretrained", lambda *a, **kw: config)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda _: SimpleNamespace(total_memory=1e10))
+    monkeypatch.setattr(torch.cuda, "get_per_process_memory_fraction", lambda _: 0.75, raising=False)
+    fractions = []
+    readers = []
+    monkeypatch.setattr(torch.cuda, "set_per_process_memory_fraction",
+                        lambda fraction, index: fractions.append((fraction, index)))
+
+    def fail(engine):
+        readers.extend([engine._reader, *engine._prefetch_readers])
+        raise RuntimeError("load failed after applying the cap")
+
+    monkeypatch.setattr(StreamingLosslessModel, "_initialize_resident", fail)
+    with pytest.raises(RuntimeError, match="load failed after applying the cap"):
+        StreamingLosslessModel("tiny", store, device="cuda:1", config=EngineConfig(vram_cap_gb=4))
+    assert fractions == [(0.4, 1), (0.75, 1)]
+    assert readers and all(reader._fh.closed for reader in readers)
 
 
 class TestUnloadEndpoint:

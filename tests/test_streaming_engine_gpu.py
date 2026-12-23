@@ -21,14 +21,18 @@ pytestmark = pytest.mark.skipif(not _HAS, reason="needs CUDA + triton")
 
 
 def _build_tiny_model(tie: bool, seed: int, intermediate_size: int = 64,
-                      vocab_size: int = 97, hidden_size: int = 32):
-    from transformers import Qwen3Config, AutoModelForCausalLM
+                      vocab_size: int = 97, hidden_size: int = 32, family: str = "qwen3"):
+    from transformers import AutoModelForCausalLM, LlamaConfig, Qwen3Config
     torch.manual_seed(seed)
-    cfg = Qwen3Config(vocab_size=vocab_size, hidden_size=hidden_size,
-                      intermediate_size=intermediate_size,
-                      num_hidden_layers=3, num_attention_heads=4,
-                      num_key_value_heads=2, head_dim=8,
-                      max_position_embeddings=64, tie_word_embeddings=tie)
+    shape = dict(vocab_size=vocab_size, hidden_size=hidden_size,
+                 intermediate_size=intermediate_size,
+                 num_hidden_layers=3, num_attention_heads=4,
+                 num_key_value_heads=2, head_dim=8,
+                 max_position_embeddings=64, tie_word_embeddings=tie)
+    cfg = Qwen3Config(**shape) if family == "qwen3" else LlamaConfig(
+        **shape, rope_theta=500000.0, rope_scaling={
+            "rope_type": "llama3", "factor": 8.0, "low_freq_factor": 1.0,
+            "high_freq_factor": 4.0, "original_max_position_embeddings": 16})
     model = AutoModelForCausalLM.from_config(cfg, dtype=torch.bfloat16)
     model.eval()
     return cfg, model

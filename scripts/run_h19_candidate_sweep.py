@@ -53,6 +53,7 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
 import torch
 
 from afterimage.bench.prompt_suite import prompt_cases, render_chat_prompt
+from afterimage.speclab.guard import wait_if_paused
 from scripts.run_bounded_suite import (
     cool_down,
     command_output,
@@ -277,6 +278,9 @@ def main() -> int:
                 rng.shuffle(order)
                 log("  REPEAT %d/%d  order=%s" % (repeat + 1, args.repeats, order))
                 for n in order:
+                    # safe point: `speclab.py pause <dir>` (the output's folder) waits here,
+                    # never inside a timed sweep; the cooldown below follows any pause
+                    wait_if_paused(out.parent, log)
                     cooldown = cool_down(args.cooldown_seconds, args.cooldown_max_temp_c)
                     cache = drop_caches()
                     measured = engine.measure_candidate_sweep_latency(ids, [n])[0]

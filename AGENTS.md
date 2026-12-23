@@ -5,6 +5,13 @@ running supported BF16 language models under limited GPU memory. Package code
 lives under `afterimage/` (a flat layout, not `src/`); tests and benchmark
 evidence must distinguish measured results from projections.
 
+For work on a paper, start with `paper/README.md` when the local manuscript
+workspace is available. It lists each paper's folder and latest draft and the
+rules for drafts, archives and figure code. For the speculative-decoding paper,
+`paper/paper2-split-weights/PLAN.md` gives the current experiment order and
+links to the evidence for each comparison. The manuscript workspace is
+gitignored.
+
 ## Focused commands
 
 Lifecycle owners and recovery are documented in `docs/STATE_MACHINES.md`.
@@ -18,6 +25,30 @@ Do not generalize model-family, CUDA, ROCm, latency, or memory claims beyond
 observed evidence. Preserve locked dependencies, model caches, generated
 artifacts, and unrelated worktree changes.
 
+
+## Performance work and benchmarks
+
+Timed results must measure the method, never slow code around it. Before any
+timed run (benchmark, live comparison, paper number):
+
+- Profile one step end to end (torch.profiler plus host timing) and compare
+  each part with its hardware bound: bytes read / storage bandwidth, bytes
+  touched / GPU memory bandwidth, FLOPs / tensor throughput. A part more than
+  about 2x from its bound is an implementation problem to fix first, or to
+  record with its reason.
+- Common causes found in this repository: materialising dequantized weights
+  before a matmul (fuse the dequantization into the matmul kernel); buffered
+  reads of streamed weights (the page cache capped reads at about a third of
+  the SSD; use O_DIRECT into pinned memory); per-kernel launch overhead in
+  small eager steps (CUDA graphs, fused kernels); attention over masked-out
+  cache slots; re-feeding work a cache could keep; planners whose candidate
+  sets grow without bound.
+- Apply every speed-up to all compared methods where it applies, and test it
+  for equal outputs (bit-exact for verification paths, equal up to summation
+  order for drafts) before timing.
+- Keep a switch for each optimisation (`AFTERIMAGE_DIRECT_IO`,
+  `AFTERIMAGE_DRAFT_KERNELS`, `AFTERIMAGE_GRAPH_DRAFT`) so the old path stays
+  measurable.
 
 ## Git and Handoff
 
