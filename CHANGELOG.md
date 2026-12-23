@@ -5,6 +5,12 @@ No tagged releases yet. Everything below is `main`.
 
 ## [Unreleased]
 
+### Fixed
+
+The launchers read the CUDA version of newer NVIDIA drivers, which print "CUDA UMD Version". They took these for
+drivers without CUDA 12.8 and installed the `cu124` build, which has no support for RTX 50 cards. An environment that
+already has the other build is corrected on the next start. The launcher helpers now come from the shared launcher kit.
+
 ### Security
 
 `uv.lock` now resolves Pillow 13.0.0 (nine advisories, fixed in 13.0.0) and certifi 2026.10.19. The server's

@@ -101,19 +101,24 @@ if (Get-Command nvidia-smi -ErrorAction SilentlyContinue) {
   $null = Invoke-NativeQuiet nvidia-smi @("-L")
   if ($LASTEXITCODE -eq 0) { $gpu = "nvidia" }
 }
+# RTX 50 cards need a build for CUDA 12.8, which older drivers cannot run. AFTERIMAGE_TORCH_INDEX_URL overrides the choice.
+$driverCuda = Get-DriverCudaVersion
+$torchBuild = if ($gpu -ne "nvidia") { "cpu" } elseif ($driverCuda -and [version]$driverCuda -ge [version]"12.8") { "cu128" } else { "cu124" }
+$torchIndex = if ($gpu -eq "nvidia" -and $env:AFTERIMAGE_TORCH_INDEX_URL) { $env:AFTERIMAGE_TORCH_INDEX_URL } else { "https://download.pytorch.org/whl/$torchBuild" }
 $nativeWindows = [Environment]::OSVersion.Platform -eq "Win32NT"
 $platformTag = if ($nativeWindows) { "windows" } else { "unix" }
-$fingerprint = "$((Get-FileHash pyproject.toml -Algorithm SHA256).Hash)|uv=$UvVersion|python=3.11|$gpu|$platformTag"
+$fingerprint = "$((Get-FileHash pyproject.toml -Algorithm SHA256).Hash)|uv=$UvVersion|python=3.11|$gpu|$platformTag|$torchIndex"
 $marker = ".\.venv\.afterimage-sync"
 $installed = if (Test-Path -LiteralPath $marker) { (Get-Content -LiteralPath $marker -Raw).Trim() } else { "" }
 if ($Action -eq "repair" -or $installed -ne $fingerprint -or -not (Test-Path -LiteralPath $exe)) {
   $reinstall = @()
   if ($Action -eq "repair") { $reinstall = @("--reinstall") }
-  $torchIndex = if ($gpu -eq "nvidia") { Get-CudaTorchIndex } else { "https://download.pytorch.org/whl/cpu" }
+  # Without this, pip keeps a PyTorch that is already there, also when it is the build for another CUDA version.
+  $torchReinstall = @(if ($Action -ne "repair" -and $installed -and -not $installed.EndsWith("|$torchIndex")) { "--reinstall-package", "torch" } else { $reinstall })
   Invoke-InstallRetry "PyTorch installation" {
     $previousErrorActionPreference = $ErrorActionPreference
     $ErrorActionPreference = "Continue"
-    $output = & $uv pip install --python $python @reinstall torch --index-url $torchIndex 2>&1
+    $output = & $uv pip install --python $python @torchReinstall torch --index-url $torchIndex 2>&1
     $installExit = $LASTEXITCODE
     $ErrorActionPreference = $previousErrorActionPreference
     $output | Write-Host

@@ -72,6 +72,8 @@ timed run (benchmark, live comparison, paper number):
 - Keep shared install mechanics in `scripts/install-utils.ps1` and
   `scripts/install-utils.sh`. Preserve idempotent reruns, bounded transient
   retries, install locking, disk checks, user state, and `.setup/install.log`.
+  These files come from the shared launcher kit: change them there, then run
+  `uvx copier update --defaults -a .copier-answers.launcher-kit.yml`.
 - Verify launcher changes with PowerShell parsing, `bash -n`, the focused
   delivery audit, and `docker compose config`. Do not run the full application
   test suite unless the change affects application behavior.

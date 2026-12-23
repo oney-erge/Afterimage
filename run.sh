@@ -49,8 +49,17 @@ install_retry "Python installation" "$uv" python install 3.11
 gpu=cpu
 if command -v nvidia-smi >/dev/null 2>&1 && nvidia-smi -L >/dev/null 2>&1; then gpu=nvidia
 elif command -v rocm-smi >/dev/null 2>&1 && rocm-smi >/dev/null 2>&1; then gpu=amd; fi
+# RTX 50 cards need a build for CUDA 12.8, which older drivers cannot run. AFTERIMAGE_TORCH_INDEX_URL overrides the choice.
+driver_cuda=$(install_driver_cuda)
+case "$gpu" in
+  nvidia) torch_build=$(awk -v driver="${driver_cuda:-0.0}" 'BEGIN { split(driver, d, "."); print (d[1] * 1000 + d[2] >= 12008) ? "cu128" : "cu124" }') ;;
+  amd) torch_build=rocm6.1 ;;
+  *) torch_build=cpu ;;
+esac
+torch_index="https://download.pytorch.org/whl/$torch_build"
+if [ "$gpu" = nvidia ]; then torch_index=${AFTERIMAGE_TORCH_INDEX_URL:-$torch_index}; fi
 if command -v sha256sum >/dev/null 2>&1; then source_hash=$(sha256sum pyproject.toml uv.lock | sha256sum | cut -d' ' -f1); else source_hash=$(shasum -a 256 pyproject.toml uv.lock | shasum -a 256 | cut -d' ' -f1); fi
-fingerprint="$source_hash|uv=$uv_version|python=3.11|$gpu"
+fingerprint="$source_hash|uv=$uv_version|python=3.11|$gpu|$torch_index"
 installed=$(cat .venv/.afterimage-sync 2>/dev/null || true)
 runtime_healthy=0
 if [ -x .venv/bin/python ] && [ -x "$exe" ] && .venv/bin/python - "$gpu" >/dev/null 2>&1 <<'PY'
@@ -70,13 +79,13 @@ then
 fi
 if [ "$action" = repair ] || [ "$installed" != "$fingerprint" ] || [ "$runtime_healthy" -ne 1 ]; then
   reinstall=()
-  if [ "$action" = repair ] || [ "$runtime_healthy" -ne 1 ]; then
+  if [ "$action" = repair ] || [ "$runtime_healthy" -ne 1 ] || [ "${installed##*|}" != "$torch_index" ]; then
     reinstall+=(--reinstall-package torch)
   fi
   case "$gpu" in
-    nvidia) torch_index=$(install_cuda_torch_index); extras='.[gpu,server]' ;;
-    amd) torch_index=https://download.pytorch.org/whl/rocm6.1; extras='.[server]'; echo "AMD support is experimental." ;;
-    *) torch_index=https://download.pytorch.org/whl/cpu; extras='.[server]' ;;
+    nvidia) extras='.[gpu,server]' ;;
+    amd) extras='.[server]'; echo "AMD support is experimental." ;;
+    *) extras='.[server]' ;;
   esac
   install_retry "PyTorch installation" "$uv" pip install --python .venv/bin/python "${reinstall[@]}" torch --index-url "$torch_index"
   app_reinstall=(); [ "$action" = repair ] && app_reinstall+=(--reinstall-package afterimage-llm)
