@@ -283,7 +283,7 @@ wheels = [
 
 [[package]]
 name = "deepspeed"
-version = "0.20.3"
+version = "0.20.4"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "einops" },
@@ -299,7 +299,7 @@ dependencies = [
     { name = "torch" },
     { name = "tqdm" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/01/4f/dc4da31dda32f91f7e9c252a2204d891585ce8aa0a02547fb15d1552dd18/deepspeed-0.20.3.tar.gz", hash = "sha256:b6a69c34d728f1dca755a55607147f3a27704bc1016d6fdb377c6ee4dcfb6130", size = 2380923, upload-time = "2026-12-11T00:39:47.387Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/4c/db/367d1d5d3dbcc43cf3df30a86277ad8c920c11e67e2bb0665f669a76534c/deepspeed-0.20.4.tar.gz", hash = "sha256:28e2d1458830c52507d8ffdb4fc315e8eef9d93e9ae981f68269efaeebdf0e75", size = 2464031, upload-time = "2026-12-22T18:49:38.06Z" }
 
 [[package]]
 name = "dfloat11"
@@ -334,7 +334,7 @@ wheels = [
 
 [[package]]
 name = "fastapi"
-version = "0.168.3"
+version = "0.169.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "annotated-doc" },
@@ -345,9 +345,9 @@ dependencies = [
     { name = "typing-extensions" },
     { name = "typing-inspection" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/10/90/26e35edac22d795c259f9c54dc97c28a08b53ec03c35225bfc5426974341/fastapi-0.168.3.tar.gz", hash = "sha256:cf94ae7ed632d1aefcd67c57367eef87550e553be913298775648f731fcc6c02", size = 569014, upload-time = "2026-12-17T21:44:07.009Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/d0/4b/0647f8c32f07385635943722f6310d88e3c9d8a0a3a8201867ed5791ae56/fastapi-0.169.0.tar.gz", hash = "sha256:570fb89e968688a9e7714eb7b193f9c6b069c6339f2bce15f6864c97bd40eb87", size = 579038, upload-time = "2026-12-27T12:55:15.468Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/5e/96/f77bb3a0a3fdaa6877bbe4cebf2b9792e495a267c3ded1483fe73f296b58/fastapi-0.168.3-py3-none-any.whl", hash = "sha256:8e53f25ff06f116f30b2478938bce798b8456b2c0ae0d3ef91939ae423226fcb", size = 165471, upload-time = "2026-12-17T21:44:05.508Z" },
+    { url = "https://files.pythonhosted.org/packages/c0/70/ce4b0fbad7e319ceb5e92649f6effb4bb18cbaf2490481377d5d5fc0897d/fastapi-0.169.0-py3-none-any.whl", hash = "sha256:c612853cb48e34377e462428547401d35ed688141ee16ad574d84bf66db5cfa2", size = 169844, upload-time = "2026-12-27T12:55:13.365Z" },
 ]
 
 [[package]]
